@@ -44,7 +44,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let reader = WireLogReader(
-            sessionsRoot: kimiCodeHome.appendingPathComponent("sessions", isDirectory: true).path
+            sessionsRoot: kimiCodeHome.appendingPathComponent("sessions", isDirectory: true).path,
+            sessionIndexPath: kimiCodeHome.appendingPathComponent("session_index.jsonl").path
         )
         let balanceSource = LiveBalanceSource(config: configSource)
         let dailySource = LiveDailyUsageSource(reader: reader)

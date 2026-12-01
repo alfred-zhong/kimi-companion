@@ -747,25 +747,41 @@ public enum SelfCheck {
 
             // 三个都成功。
             final class ScriptedHTTP: HTTPClient, @unchecked Sendable {
-                var urls: [String] = []
-                var statusByHost: [String: Int] = [:]
-                var bodyByPath: [String: String] = [:]
+                /// 三个 provider 现在并发抓取，`get` 会被多个任务同时调用：计数与配置表都必须加锁。
+                private let lock = NSLock()
+                private var recordedURLs: [String] = []
+                private var statusByHost: [String: Int] = [:]
+                private var bodyByPath: [String: String] = [:]
+
+                var urls: [String] {
+                    lock.withLock { recordedURLs }
+                }
+
+                func setStatus(_ status: Int, forHost host: String) {
+                    lock.withLock { statusByHost[host] = status }
+                }
+
+                func setBody(_ body: String, forPath path: String) {
+                    lock.withLock { bodyByPath[path] = body }
+                }
+
                 func get(url: URL, headers: [String: String], timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse) {
-                    urls.append(url.absoluteString)
-                    let status = statusByHost[url.host ?? ""] ?? 200
+                    let (status, body) = lock.withLock { () -> (Int, String) in
+                        recordedURLs.append(url.absoluteString)
+                        return (statusByHost[url.host ?? ""] ?? 200, bodyByPath[url.path] ?? "{}")
+                    }
                     if status != 200 {
                         throw HTTPError.unauthorized(status: status)
                     }
-                    let body = bodyByPath[url.path] ?? "{}"
                     let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
                     return (Data(body.utf8), resp)
                 }
             }
 
             let http = ScriptedHTTP()
-            http.bodyByPath["/user/balance"] = #"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"65.92"}]}"#
-            http.bodyByPath["/zen/go/v1/usage"] = #"{"usage":{"rolling":{"status":"ok","percent":16,"resetsAt":"2026-09-22T11:17:56Z"},"weekly":{"status":"ok","percent":22,"resetsAt":"2026-09-28T00:00:00Z"},"monthly":{"status":"ok","percent":13,"resetsAt":"2026-10-19T00:00:00Z"}}}"#
-            http.bodyByPath["/v1/users/me/balance"] = #"{"code":0,"data":{"available_balance":49.58894,"voucher_balance":46.58893,"cash_balance":3.00001},"status":true}"#
+            http.setBody(#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"65.92"}]}"#, forPath: "/user/balance")
+            http.setBody(#"{"usage":{"rolling":{"status":"ok","percent":16,"resetsAt":"2026-09-22T11:17:56Z"},"weekly":{"status":"ok","percent":22,"resetsAt":"2026-09-28T00:00:00Z"},"monthly":{"status":"ok","percent":13,"resetsAt":"2026-10-19T00:00:00Z"}}}"#, forPath: "/zen/go/v1/usage")
+            http.setBody(#"{"code":0,"data":{"available_balance":49.58894,"voucher_balance":46.58893,"cash_balance":3.00001},"status":true}"#, forPath: "/v1/users/me/balance")
 
             let source = LiveBalanceSource(config: KimiConfigSource(configPath: configPath), http: http)
 
@@ -789,7 +805,7 @@ public enum SelfCheck {
             ])
 
             // 只让 Kimi 失败：另一个必须不受影响。
-            http.statusByHost["api.moonshot.cn"] = 401
+            http.setStatus(401, forHost: "api.moonshot.cn")
             let partial = sync { await source.capture(now: now) }
             check("Source.independent.deepseekStillOK", partial.capture(for: .deepseek).result?.balance == 65.92)
             check("Source.independent.kimiFailed", partial.capture(for: .kimi).result == nil)
@@ -805,7 +821,7 @@ public enum SelfCheck {
             api_key = "\(goodKey)"
             """
             try? Data(onlyDeepSeek.utf8).write(to: URL(fileURLWithPath: configPath))
-            http.statusByHost.removeAll()
+            http.setStatus(200, forHost: "api.moonshot.cn")
             let missing = sync { await source.capture(now: now) }
             check("Source.sectionMissing.deepseekOK", missing.capture(for: .deepseek).result?.balance == 65.92)
             check("Source.sectionMissing.opencode", missing.capture(for: .opencodeGo).failure == .providerMissing)
@@ -1313,7 +1329,111 @@ public enum SelfCheck {
             check("DirCache.pruneUnaffected", pruned.count == 2 && keys(pruned) == oracle())
         }
 
-        // MARK: - 能耗：网络会话不落盘
+        // MARK: - SessionIndex：只读解析
+
+        do {
+            let text = [
+                #"{"sessionId":"a","sessionDir":"/x/sessions/wd_a/s1","workDir":"/repo/a"}"#,
+                #"{"sessionId":"b","deleted":true}"#,
+                "not json",
+                #"{"sessionId":"c","sessionDir":"relative/path","workDir":"  "}"#,
+            ].joined(separator: "\n") + "\n"
+            let index = SessionIndex.parse(text)
+            check("SessionIndex.lineCount", index.lines.count == 4)
+            check("SessionIndex.sessionDirs", index.sessionDirs == ["/x/sessions/wd_a/s1"])
+            check("SessionIndex.workDir", index.lines[0].workDir == "/repo/a")
+            check("SessionIndex.tombstoneIgnored", index.lines[1].sessionDir == nil)
+            check("SessionIndex.garbageIgnored", index.lines[2].sessionDir == nil)
+            check("SessionIndex.relativeRejected", index.lines[3].sessionDir == nil)
+            check("SessionIndex.blankWorkDirNil", index.lines[3].workDir == nil)
+            check("SessionIndex.rawPreserved", index.lines[2].raw == "not json")
+            check("SessionIndex.trailingNewline", index.hadTrailingNewline)
+            check("SessionIndex.noTrailingNewline", !SessionIndex.parse("{}").hadTrailingNewline)
+            check("SessionIndex.missingFile", SessionIndex.read(at: URL(fileURLWithPath: "/nonexistent/x.jsonl")) == nil)
+        }
+
+        // MARK: - WireLogReader：索引提示（只加不减 + 缺失回退 + 全量兜底）
+
+        do {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-index-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let sessionsRoot = root.appendingPathComponent("sessions").path
+            let indexURL = root.appendingPathComponent("session_index.jsonl")
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+            func line(_ tsMs: Int64, output: Int = 1) -> String {
+                #"{"type":"usage.record","agentId":"main","model":"DeepSeek/x","usage":{"inputOther":10,"output":\#(output),"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":\#(tsMs)}"# + "\n"
+            }
+            func write(_ rel: String, _ content: String) {
+                let url = root.appendingPathComponent("sessions/" + rel)
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(content.utf8).write(to: url)
+            }
+            func append(_ rel: String, _ content: String) {
+                guard let handle = try? FileHandle(forWritingTo: root.appendingPathComponent("sessions/" + rel)) else { return }
+                defer { try? handle.close() }
+                handle.seekToEndOfFile()
+                handle.write(Data(content.utf8))
+            }
+            var indexWrites = 0
+            /// 每次写入都推进 mtime，确保 reader 的 (mtime, size) 缓存一定失效。
+            func setIndex(_ sessionDirs: [String]) {
+                indexWrites += 1
+                let text = sessionDirs
+                    .map { #"{"sessionId":"s","sessionDir":"\#($0)","workDir":"/repo"}"# }
+                    .joined(separator: "\n") + "\n"
+                try? Data(text.utf8).write(to: indexURL)
+                try? fm.setAttributes(
+                    [.modificationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(indexWrites))],
+                    ofItemAtPath: indexURL.path
+                )
+            }
+
+            write("wd_a/s1/agents/main/wire.jsonl", line(nowMs - 50_000))
+            setIndex(["\(sessionsRoot)/wd_a/s1"])
+            let reader = WireLogReader(sessionsRoot: sessionsRoot, sessionIndexPath: indexURL.path)
+
+            check("IndexReader.initial", reader.events(now: now).count == 1)
+
+            // 索引没变、目录 mtime 没变：追加仍要读到（已知 wire 每 tick 都 stat）。
+            append("wd_a/s1/agents/main/wire.jsonl", line(nowMs - 40_000))
+            check("IndexReader.append", reader.events(now: now).count == 2)
+
+            // 同一会话新建 agent：`agents/` 目录 mtime 变化 → 重新列目录发现。
+            write("wd_a/s1/agents/agent-2/wire.jsonl", line(nowMs - 30_000))
+            check("IndexReader.newAgent", reader.events(now: now).count == 3)
+
+            // 新会话没进索引：steady tick 看不到（由全量兜底负责）。
+            write("wd_b/s2/agents/main/wire.jsonl", line(nowMs - 20_000))
+            check("IndexReader.unindexedHidden", reader.events(now: now).count == 3)
+
+            // 新会话进入索引：当次 tick 立即补读，不等兜底。
+            setIndex(["\(sessionsRoot)/wd_a/s1", "\(sessionsRoot)/wd_b/s2"])
+            check("IndexReader.indexedImmediately", reader.events(now: now).count == 4)
+
+            // 会话从索引消失但目录还在：已知 wire 照旧 stat，计数不闪断。
+            setIndex(["\(sessionsRoot)/wd_b/s2"])
+            check("IndexReader.removedFromIndexStillCounted", reader.events(now: now).count == 4)
+
+            // 目录真删了：游标退休。
+            try? fm.removeItem(at: root.appendingPathComponent("sessions/wd_a"))
+            check("IndexReader.directoryDeleted", reader.events(now: now).count == 1)
+
+            // 索引整个消失：回退全树 walk，结果与全量一致。
+            try? fm.removeItem(at: indexURL)
+            write("wd_c/s3/agents/main/wire.jsonl", line(nowMs - 10_000))
+            check("IndexReader.missingIndexFallsBack", reader.events(now: now).count == 2)
+
+            // 未入索引的新会话：steady tick 看不到，兜底全树 walk（第 30 次调用）后可见。
+            write("wd_d/s4/agents/main/wire.jsonl", line(nowMs - 5_000))
+            setIndex(["\(sessionsRoot)/wd_b/s2"])
+            check("IndexReader.backstopNotYet", reader.events(now: now).count == 2)
+            for _ in 0..<28 { _ = reader.events(now: now) }
+            check("IndexReader.backstopFullWalk", reader.events(now: now).count == 3)
+        }
+
 
         do {
             let configuration = URLSessionHTTPClient.ephemeralConfiguration()

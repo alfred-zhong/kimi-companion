@@ -500,17 +500,10 @@ public struct SessionCleanup: Sendable {
 
     /// 从 `session_index.jsonl` 取「bucket id + workDir」对；只用于补齐同 root 的 alias id。
     private func readIndexWorkDirs() -> [IndexWorkDir] {
-        guard let raw = try? String(contentsOf: indexURL, encoding: .utf8) else { return [] }
+        guard let index = SessionIndex.read(at: indexURL) else { return [] }
         var out: [IndexWorkDir] = []
-        for line in Self.splitLines(raw) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let data = trimmed.data(using: .utf8),
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let dir = object["sessionDir"] as? String, dir.hasPrefix("/"),
-                  let workDir = object["workDir"] as? String,
-                  !workDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { continue }
+        for line in index.lines {
+            guard let dir = line.sessionDir, let workDir = line.workDir else { continue }
             let bucket = URL(fileURLWithPath: dir).deletingLastPathComponent().lastPathComponent
             guard !bucket.isEmpty else { continue }
             out.append(IndexWorkDir(bucket: bucket, workDir: workDir))
@@ -1230,24 +1223,17 @@ public struct SessionCleanup: Sendable {
     /// 有改动才写：先备份 `session_index.jsonl.bak-<yyyyMMddHHmmss>`（本地时区），再原子替换。
     private func pruneIndex(now: Date, failures: inout [String]) -> Int {
         let fm = FileManager.default
-        guard let raw = try? String(contentsOf: indexURL, encoding: .utf8) else { return 0 }
-        let hadTrailingNewline = raw.hasSuffix("\n")
+        guard let index = SessionIndex.read(at: indexURL) else { return 0 }
 
         var kept: [String] = []
         var removed = 0
-        for line in Self.splitLines(raw) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let data = trimmed.data(using: .utf8),
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let dir = object["sessionDir"] as? String,
-                  dir.hasPrefix("/")
-            else {
-                kept.append(line)
+        for line in index.lines {
+            guard let dir = line.sessionDir else {
+                kept.append(line.raw)
                 continue
             }
             if isDirectory(URL(fileURLWithPath: dir)) {
-                kept.append(line)
+                kept.append(line.raw)
             } else {
                 removed += 1
             }
@@ -1263,7 +1249,7 @@ public struct SessionCleanup: Sendable {
             return 0
         }
 
-        let text = kept.joined(separator: "\n") + (hadTrailingNewline ? "\n" : "")
+        let text = kept.joined(separator: "\n") + (index.hadTrailingNewline ? "\n" : "")
         let tmp = URL(fileURLWithPath: indexURL.path + ".tmp")
         do {
             try Data(text.utf8).write(to: tmp)
@@ -1427,13 +1413,6 @@ public struct SessionCleanup: Sendable {
         if let n = value as? NSNumber { return n.int64Value }
         if let s = value as? String, let i = Int64(s) { return i }
         return nil
-    }
-
-    /// 按 `\n` 切行；丢掉末尾换行产生的空尾元素（写回时再补一个换行）。
-    private static func splitLines(_ text: String) -> [String] {
-        var lines = text.components(separatedBy: "\n")
-        if lines.last == "" { lines.removeLast() }
-        return lines
     }
 
     /// 本地时区的 `yyyyMMddHHmmss`（备份文件名用；固定名字会覆盖历史备份）。

@@ -24,6 +24,9 @@ import Foundation
 public final class WireLogReader: @unchecked Sendable {
     public let sessionsRoot: String
     public let parser: WireLineParser
+    /// `session_index.jsonl` 的路径：只作为「新增了哪些会话目录」的加速提示，缺失 / 损坏时
+    /// 自动回退为全树 walk。`nil` = 不用提示（SelfCheck 的既有 fixture）。
+    public let sessionIndexPath: String?
 
     private let lock = NSLock()
     /// 每文件读取状态，键为相对 sessions 根的 POSIX 路径。
@@ -41,10 +44,26 @@ public final class WireLogReader: @unchecked Sendable {
     private var ticksSinceFullWalk = 0
     /// 强制重新列目录的周期（调用次数）：60s 档下约每 30 分钟一次全量 walk。
     private static let fullWalkEvery = 30
+    /// 索引缓存：文件 (mtime, size) 未变就不重新解析。
+    private var indexCache: IndexCache?
+    /// 索引会话的 `agents/` 目录 mtime：未变就不重新列目录找新 agent。
+    private var agentsCache: [String: Date] = [:]
 
-    public init(sessionsRoot: String, parser: WireLineParser = WireLineParser()) {
+    private struct IndexCache {
+        var mtime: Date
+        var size: UInt64
+        /// 位于 `sessionsRoot` 之下的会话相对路径。
+        var sessionDirs: [String]
+    }
+
+    public init(
+        sessionsRoot: String,
+        parser: WireLineParser = WireLineParser(),
+        sessionIndexPath: String? = nil
+    ) {
         self.sessionsRoot = sessionsRoot
         self.parser = parser
+        self.sessionIndexPath = sessionIndexPath
     }
 
     /// 本机时区当日零点（ms）。
@@ -80,24 +99,29 @@ public final class WireLogReader: @unchecked Sendable {
         lastBoundaryMs = boundary
 
         ticksSinceFullWalk += 1
-        let forceRelist = ticksSinceFullWalk >= Self.fullWalkEvery
-        if forceRelist { ticksSinceFullWalk = 0 }
+        let forceFullWalk = ticksSinceFullWalk >= Self.fullWalkEvery
 
         var touched: Set<String> = []
         var visitedDirs: Set<String> = []
-        collect(
-            dir: sessionsRoot,
-            relPath: "",
-            boundaryMs: boundary,
-            forceRelist: forceRelist,
-            touched: &touched,
-            visitedDirs: &visitedDirs
-        )
+        let indexed = forceFullWalk ? nil : indexedSessionDirs()
+        if let indexed, !indexed.isEmpty {
+            steadyScan(boundaryMs: boundary, sessionDirs: indexed, touched: &touched)
+        } else {
+            collect(
+                dir: sessionsRoot,
+                relPath: "",
+                boundaryMs: boundary,
+                forceRelist: forceFullWalk,
+                touched: &touched,
+                visitedDirs: &visitedDirs
+            )
 
-        // 本轮没走到的目录（已删除 / 被替换）：目录项缓存一并作废。
-        if dirCache.count != visitedDirs.count
-            || dirCache.contains(where: { !visitedDirs.contains($0.key) }) {
-            dirCache = dirCache.filter { visitedDirs.contains($0.key) }
+            // 本轮没走到的目录（已删除 / 被替换）：目录项缓存一并作废。
+            if dirCache.count != visitedDirs.count
+                || dirCache.contains(where: { !visitedDirs.contains($0.key) }) {
+                dirCache = dirCache.filter { visitedDirs.contains($0.key) }
+            }
+            ticksSinceFullWalk = 0
         }
 
         // walk 没见到的文件：已删除，或 mtime 已滑出剪枝边界（后者的事件必然也已滑出窗口）。
@@ -137,6 +161,84 @@ public final class WireLogReader: @unchecked Sendable {
         var mtime: Date
         var childDirs: [String]
         var wireFiles: [String]
+    }
+
+    /// 索引提示：读 `session_index.jsonl`（按 mtime + size 缓存），返回位于 `sessionsRoot`
+    /// 之下的会话相对路径。读不到 / 解析不出任何合法路径时返回 nil，调用方回退为全树 walk。
+    private func indexedSessionDirs() -> [String]? {
+        guard let path = sessionIndexPath else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let mtime = values.contentModificationDate
+        else { return nil }
+        let size = UInt64(max(values.fileSize ?? 0, 0))
+        if let cached = indexCache, cached.mtime == mtime, cached.size == size {
+            return cached.sessionDirs
+        }
+        guard let index = SessionIndex.read(at: url) else { return nil }
+        let prefix = sessionsRoot.hasSuffix("/") ? sessionsRoot : sessionsRoot + "/"
+        let dirs = index.sessionDirs.compactMap { dir -> String? in
+            guard dir.hasPrefix(prefix) else { return nil }
+            let rel = String(dir.dropFirst(prefix.count))
+            return rel.isEmpty ? nil : rel
+        }
+        indexCache = IndexCache(mtime: mtime, size: size, sessionDirs: dirs)
+        return dirs
+    }
+
+    /// 索引提示的每 tick 扫描（替代全树 walk）：
+    /// 1. 已知 `wire.jsonl` 全部 stat 一遍 —— 索引里没有的会话也照旧推进，不让它们闪断；
+    /// 2. 索引会话的 `agents/` 目录 mtime 变化时重新列一次，补扫新出现的 agent。
+    ///
+    /// 唯一不覆盖的是「索引里没有的新会话」与「布局外的 `wire.jsonl`」：这两类由
+    /// `fullWalkEvery` 次调用后的全树 walk 兜底。
+    private func steadyScan(boundaryMs: Int64, sessionDirs: [String], touched: inout Set<String>) {
+        func statWire(_ relPath: String) {
+            let abs = sessionsRoot + "/" + relPath
+            guard let values = try? URL(fileURLWithPath: abs)
+                .resourceValues(forKeys: Self.fileKeys) else { return }
+            let mtimeMs = Int64((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+            // mtime 剪枝：早于边界的文件，其全部记录按时间序也必然在窗口之外。
+            guard mtimeMs >= boundaryMs else { return }
+            touched.insert(relPath)
+            processFile(
+                path: abs,
+                relPath: relPath,
+                size: UInt64(max(values.fileSize ?? 0, 0)),
+                mtimeMs: mtimeMs,
+                identity: values.fileResourceIdentifier as? NSObject,
+                boundaryMs: boundaryMs
+            )
+        }
+
+        for relPath in Array(cursors.keys) {
+            statWire(relPath)
+        }
+
+        var visited: Set<String> = []
+        for rel in sessionDirs {
+            let agentsRel = rel + "/agents"
+            let agentsAbs = sessionsRoot + "/" + agentsRel
+            guard let mtime = (try? URL(fileURLWithPath: agentsAbs)
+                .resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            else { continue }
+            visited.insert(rel)
+            if agentsCache[rel] == mtime { continue }
+            agentsCache[rel] = mtime
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: URL(fileURLWithPath: agentsAbs),
+                includingPropertiesForKeys: Array(Self.scanKeys),
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in entries {
+                guard (try? entry.resourceValues(forKeys: Self.scanKeys))?.isDirectory == true else { continue }
+                let wireRel = agentsRel + "/" + entry.lastPathComponent + "/wire.jsonl"
+                if !touched.contains(wireRel) { statWire(wireRel) }
+            }
+        }
+        if agentsCache.count != visited.count {
+            agentsCache = agentsCache.filter { visited.contains($0.key) }
+        }
     }
 
     private func collect(
@@ -372,5 +474,7 @@ public final class WireLogReader: @unchecked Sendable {
         lastBoundaryMs = nil
         dirCache.removeAll()
         ticksSinceFullWalk = 0
+        indexCache = nil
+        agentsCache.removeAll()
     }
 }
