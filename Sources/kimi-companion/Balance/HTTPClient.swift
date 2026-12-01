@@ -14,16 +14,38 @@ public enum HTTPError: Error, Equatable, Sendable {
     case missingCredential
 }
 
-/// 只走 HTTPS 的 `URLSession.shared` 实现。未配 `NSAppTransportSecurity` 例外。
+/// 只走 HTTPS 的 `URLSession` 实现。未配 `NSAppTransportSecurity` 例外。
+///
+/// 用 ephemeral 会话：余额 / 配额是实时数据，缓存零价值；而默认的 `URLSession.shared`
+/// 会把响应写进 `~/Library/Caches/<bundle-id>/Cache.db`，与本 app「运行期只有 UserDefaults
+/// 落盘」的约束冲突（ADR-0004）。
 public struct URLSessionHTTPClient: HTTPClient {
-    public init() {}
+    private let session: URLSession
+
+    public init() {
+        self.init(configuration: Self.ephemeralConfiguration())
+    }
+
+    init(configuration: URLSessionConfiguration) {
+        self.session = URLSession(configuration: configuration)
+    }
+
+    static func ephemeralConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpShouldSetCookies = false
+        return configuration
+    }
 
     public func get(url: URL, headers: [String: String], timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, timeoutInterval: timeoutSeconds)
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         request.httpMethod = "GET"
         do {
-            let (data, resp) = try await URLSession.shared.data(for: request)
+            let (data, resp) = try await session.data(for: request)
             guard let http = resp as? HTTPURLResponse else { throw HTTPError.invalidResponse }
             switch http.statusCode {
             case 200..<300: return (data, http)

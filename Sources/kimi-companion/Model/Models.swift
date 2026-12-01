@@ -347,16 +347,62 @@ public struct TokenStats: Equatable, Sendable {
     }
 }
 
-/// 单小时滑动桶。
-public struct HourBucket: Equatable, Sendable {
-    public let startMs: Int64
-    public let endMs: Int64
-    public var stats: TokenStats
+/// 一次模型调用在 `step.end` 里留下的性能观测。
+///
+/// 与 token 口径分离：`usage.record` 已经贡献了调用 token，`step.end` 里的 `usage`
+/// 只用来取本次输出量参与速度计算，**绝不**并入 `TokenStats`（否则同一次调用双计）。
+public struct StepPerformance: Equatable, Sendable {
+    /// 本次调用的输出 token（`step.end.usage.output`）。
+    public let outputTokens: Int
+    /// 服务端解码耗时（`llmServerDecodeMs`）。
+    public let decodeMs: Int
+    /// 端到端首 token 延迟（`llmFirstTokenLatencyMs`）；缺失时为 nil。
+    public let firstTokenMs: Int?
+    /// `step.end.finishReason`；`error` / `interrupted` 不进入性能均值。
+    public let finishReason: String?
 
-    public init(startMs: Int64, endMs: Int64, stats: TokenStats = TokenStats()) {
-        self.startMs = startMs
-        self.endMs = endMs
-        self.stats = stats
+    public init(outputTokens: Int, decodeMs: Int, firstTokenMs: Int? = nil, finishReason: String? = nil) {
+        self.outputTokens = outputTokens
+        self.decodeMs = decodeMs
+        self.firstTokenMs = firstTokenMs
+        self.finishReason = finishReason
+    }
+
+    /// 成功完成且数据可用：排除 error / interrupted，要求 output、decodeMs 都大于 0。
+    public var isUsable: Bool {
+        guard finishReason != "error", finishReason != "interrupted" else { return false }
+        return outputTokens > 0 && decodeMs > 0
+    }
+}
+
+/// 今日最近若干次成功调用的性能聚合（最多 10 次，按时间升序）。
+public struct RecentPerformance: Equatable, Sendable {
+    public static let sampleLimit = 10
+    /// 只含 `StepPerformance.isUsable` 的观测；不足 10 次时就是全部可用观测。
+    public let samples: [StepPerformance]
+
+    public init(samples: [StepPerformance] = []) {
+        self.samples = samples
+    }
+
+    public var sampleCount: Int { samples.count }
+    public var isEmpty: Bool { samples.isEmpty }
+
+    /// 最近 N 次的合并吞吐：总输出 ÷ 总解码时间。
+    /// 用 pooled 而不是逐次速度的算术平均——“输出 1 个 token、解码几毫秒”的短调用
+    /// 会把逐次均值拉到几百 tok/s，pooled 才反映实际吞吐。
+    public var pooledTokensPerSecond: Double? {
+        let output = samples.reduce(0) { $0 + $1.outputTokens }
+        let decodeMs = samples.reduce(0) { $0 + $1.decodeMs }
+        guard output > 0, decodeMs > 0 else { return nil }
+        return Double(output) / (Double(decodeMs) / 1000)
+    }
+
+    /// 首 token 延迟的算术平均；只统计带 `firstTokenMs` 且大于 0 的调用。
+    public var meanFirstTokenMs: Double? {
+        let values = samples.compactMap(\.firstTokenMs).filter { $0 > 0 }
+        guard !values.isEmpty else { return nil }
+        return Double(values.reduce(0, +)) / Double(values.count)
     }
 }
 
@@ -364,23 +410,18 @@ public struct HourBucket: Equatable, Sendable {
 public struct DailyUsageSnapshot: Sendable, Equatable {
     /// 当日（本地零点至 `capturedAt`）全部会话的 token 与请求次数合计。
     public let today: TokenStats
-    /// 长度 12，index 0 最旧、末位最新；区间左开右闭 `(startMs, endMs]`；末桶是完整一小时。
-    public let hourly: [HourBucket]
+    /// 今日最近 10 次成功调用的性能；与 `today` 来自同一份 wire 事件流。
+    public let recentPerformance: RecentPerformance
     public let capturedAt: Date
 
-    public init(today: TokenStats, hourly: [HourBucket], capturedAt: Date) {
+    public init(
+        today: TokenStats,
+        recentPerformance: RecentPerformance = RecentPerformance(),
+        capturedAt: Date
+    ) {
         self.today = today
-        self.hourly = hourly
+        self.recentPerformance = recentPerformance
         self.capturedAt = capturedAt
-    }
-
-    /// 后 5 个小时桶的并集，等价于 `[now-5h, now]`。
-    public var last5h: TokenStats {
-        var sum = TokenStats()
-        for bucket in hourly.suffix(5) {
-            sum += bucket.stats
-        }
-        return sum
     }
 }
 

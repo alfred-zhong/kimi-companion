@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 /// 自检入口：纯函数断言 + 集成断言（含 HTTP 解码、增量读取契约、tick 状态机）。
@@ -945,11 +946,27 @@ public enum SelfCheck {
             let otherPrefixRequest = #"{"type":"context.append_loop_event","agentId":"agent-3","event":{"type":"step.begin","turnId":"7","step":14},"time":7}"#
             check("Wire.request.attributionIgnored",
                   p.parse(line: otherPrefixRequest, relPath: "a", lineOffset: 0)?.stats == TokenStats(requestCount: 1))
-            // 同一行族的其它事件不是请求：content.part（哪怕正文里出现 `step.begin`）与 step.end 都不计。
+            // 同一行族的其它事件不是请求：content.part（哪怕正文里出现 `step.begin`）不计；
+            // step.end 也不计请求，只可能带性能观测。
             let contentPart = #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","turnId":"0","step":1,"part":{"type":"think","think":"next tick logs step.begin"}},"time":9}"#
             check("Wire.request.skip.contentPart", p.parse(line: contentPart, relPath: "a", lineOffset: 0) == nil)
-            let stepEnd = #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","turnId":"0","step":1,"finishReason":"tool_use"},"time":10}"#
-            check("Wire.request.skip.stepEnd", p.parse(line: stepEnd, relPath: "a", lineOffset: 0) == nil)
+            let stepEndWithoutPerf = #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","turnId":"0","step":1,"finishReason":"tool_use"},"time":10}"#
+            check("Wire.stepEnd.skipWithoutPerformance", p.parse(line: stepEndWithoutPerf, relPath: "a", lineOffset: 0) == nil)
+            // step.end 的性能观测：token / 请求次数都为 0，只带输出量、解码耗时、首字延迟与 finishReason。
+            let stepEnd = #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","turnId":"0","step":1,"finishReason":"end_turn","usage":{"inputOther":100,"output":50,"inputCacheRead":10,"inputCacheCreation":2},"llmFirstTokenLatencyMs":1200,"llmServerDecodeMs":2000},"time":11}"#
+            let perf = p.parse(line: stepEnd, relPath: "w/s/agents/main/wire.jsonl", lineOffset: 80)
+            check("Wire.stepEnd.parsed", perf != nil)
+            check("Wire.stepEnd.noTokens", perf?.stats.isEmpty == true)
+            check("Wire.stepEnd.noRequest", perf?.requestCount == 0)
+            check("Wire.stepEnd.performance",
+                  perf?.performance == StepPerformance(
+                      outputTokens: 50, decodeMs: 2000, firstTokenMs: 1200, finishReason: "end_turn"
+                  ))
+            check("Wire.stepEnd.dedupeKey", perf?.dedupeKey == "w/s/agents/main/wire.jsonl:80")
+            // error / interrupted 也解析出来，由聚合器决定是否进入性能均值。
+            let errorEnd = #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","finishReason":"error","usage":{"output":5},"llmServerDecodeMs":100},"time":12}"#
+            check("Wire.stepEnd.errorParsed",
+                  p.parse(line: errorEnd, relPath: "a", lineOffset: 0)?.performance?.isUsable == false)
             // `llm.request` 不再计入：桌面版不写它（2026-11-13 起当日实测 0 行），CLI 同时写 `step.begin`，
             // 两个都数就会双计。
             let llmRequest = #"{"type":"llm.request","provider":"openai","modelAlias":"OpenCode Go/deepseek-v4.1-flash","agentId":"main","kind":"loop","turnStep":"0.1","time":1791598954798}"#
@@ -972,108 +989,115 @@ public enum SelfCheck {
             check("Wire.stats.mapping", ev?.stats == TokenStats(inputTokens: 18_938, outputTokens: 187, cacheCreationTokens: 0, cacheReadTokens: 145_024))
         }
 
-        // MARK: - HourlyAggregator（桶边界 + 合并口径）
+        // MARK: - DailyUsageAggregator（今日合并 + 最近 10 次性能）
 
         do {
-            let nowMs: Int64 = 24 * HOUR_MS
+            let hourMs: Int64 = 3_600_000
+            let nowMs: Int64 = 24 * hourMs
             let todayStartMs: Int64 = 0
             func event(_ id: String, _ tsMs: Int64, input: Int = 10, output: Int = 1, cacheRead: Int = 0, cacheCreation: Int = 0, requests: Int = 0) -> UsageEvent {
                 UsageEvent(tsMs: tsMs, inputOther: input, output: output,
                            cacheRead: cacheRead, cacheCreation: cacheCreation,
                            requestCount: requests, dedupeKey: id)
             }
-            let events: [UsageEvent] = [
-                event("a", nowMs - HOUR_MS / 2, input: 5),
-                event("b", nowMs - 6 * HOUR_MS, input: 10),
-                event("c", nowMs - 14 * HOUR_MS, input: 100),
-                event("d", -HOUR_MS, input: 999),
-                event("e", nowMs - HOUR_MS / 2, input: 7),
-                event("f", nowMs - 4 * HOUR_MS, input: 3),
-            ]
-            let snap = HourlyAggregator().aggregate(events: events, nowMs: nowMs, todayStartMs: todayStartMs)
+            func performance(_ id: String, _ tsMs: Int64, output: Int, decodeMs: Int, firstTokenMs: Int? = 1000, finishReason: String? = "end_turn") -> UsageEvent {
+                UsageEvent(tsMs: tsMs, inputOther: 0, output: 0, cacheRead: 0, cacheCreation: 0,
+                           performance: StepPerformance(outputTokens: output, decodeMs: decodeMs,
+                                                        firstTokenMs: firstTokenMs, finishReason: finishReason),
+                           dedupeKey: id)
+            }
 
-            check("Agg.buckets.count", snap.hourly.count == HOUR_BUCKET_COUNT)
+            let events: [UsageEvent] = [
+                event("a", nowMs - hourMs / 2, input: 5),
+                event("b", nowMs - 6 * hourMs, input: 10),
+                event("c", nowMs - 14 * hourMs, input: 100),
+                event("d", -hourMs, input: 999),
+                event("e", nowMs - hourMs / 2, input: 7),
+                event("f", nowMs - 4 * hourMs, input: 3),
+            ]
+            let snap = DailyUsageAggregator().aggregate(events: events, nowMs: nowMs, todayStartMs: todayStartMs)
+
             // 合并口径：a+b+c+e+f = 125 全部并入同一份合计；d 在今日零点之前，不计。
             check("Agg.today.combined", snap.today.inputTokens == 125)
             check("Agg.droppedBeforeToday", snap.today.inputTokens != 1_124)
-            // 桶：30min 前 → hoursAgo=0.5 → idx = 12-1-0 = 11；6h 前 → idx 5；4h 前 → idx 7；14h 前 → 不入 12 桶
-            check("Agg.bucket11", snap.hourly[11].stats.inputTokens == 12)
-            check("Agg.bucket7", snap.hourly[7].stats.inputTokens == 3)
-            check("Agg.bucket5", snap.hourly[5].stats.inputTokens == 10)
-            check("Agg.bucket.outOfWindow", snap.hourly[0].stats.inputTokens == 0)
-            check("Agg.bucket.allEventsKept", snap.hourly.reduce(0) { $0 + $1.stats.inputTokens } == 25)
-            // last5h = 后 5 桶（idx 7..11）= 3 + 12 = 15；idx 5 的 10 不在其中。
-            check("Agg.last5h", snap.last5h.inputTokens == 15)
-            check("Agg.last5h.excludesOlder", snap.hourly[5].stats.inputTokens == 10 && snap.last5h.inputTokens != 25)
-            var union = TokenStats()
-            for bucket in snap.hourly.suffix(5) { union += bucket.stats }
-            check("Agg.last5h.equalsUnionOfLast5Buckets", snap.last5h == union && union.inputTokens == 15)
+            check("Agg.recentPerformance.empty", snap.recentPerformance.isEmpty)
 
-            // 请求次数与 token 走同一套边界、同一个桶轴：`step.begin` 事件（token 全 0、requestCount = 1）
-            // 与 `usage.record` 事件一起落桶，两者互不干扰。
+            // 请求次数与 token 走同一套今日边界：step.begin 只贡献请求，usage.record 只贡献 token。
             let requestEvents: [UsageEvent] = [
-                event("r1", nowMs - HOUR_MS / 2, input: 0, output: 0, requests: 1),
-                event("r2", nowMs - 6 * HOUR_MS, input: 0, output: 0, requests: 1),
-                event("r3", nowMs - 4 * HOUR_MS, input: 0, output: 0, requests: 1),
-                event("r4", -HOUR_MS, input: 0, output: 0, requests: 1),
-                event("r5", nowMs - 14 * HOUR_MS, input: 0, output: 0, requests: 1),
+                event("r1", nowMs - hourMs / 2, input: 0, output: 0, requests: 1),
+                event("r2", nowMs - 6 * hourMs, input: 0, output: 0, requests: 1),
+                event("r3", nowMs - 4 * hourMs, input: 0, output: 0, requests: 1),
+                event("r4", -hourMs, input: 0, output: 0, requests: 1),
+                event("r5", nowMs - 14 * hourMs, input: 0, output: 0, requests: 1),
             ]
-            let reqSnap = HourlyAggregator().aggregate(events: requestEvents, nowMs: nowMs, todayStartMs: todayStartMs)
-            // r1+r2+r3+r5 = 4；r4 在今日零点之前，不计（与 token 同一判据）。
+            let reqSnap = DailyUsageAggregator().aggregate(events: requestEvents, nowMs: nowMs, todayStartMs: todayStartMs)
             check("Agg.requests.today", reqSnap.today.requestCount == 4)
             check("Agg.requests.noTokens", !reqSnap.today.isEmpty && reqSnap.today.totalInputTokens == 0)
-            check("Agg.requests.bucket11", reqSnap.hourly[11].stats.requestCount == 1)
-            check("Agg.requests.bucket7", reqSnap.hourly[7].stats.requestCount == 1)
-            check("Agg.requests.bucket5", reqSnap.hourly[5].stats.requestCount == 1)
-            check("Agg.requests.outOfWindow", reqSnap.hourly.reduce(0) { $0 + $1.stats.requestCount } == 3)
-            check("Agg.requests.last5h", reqSnap.last5h.requestCount == 2)
-            check("Agg.requests.last5hIsUnionOfLast5Buckets",
-                  reqSnap.last5h.requestCount == reqSnap.hourly.suffix(5).reduce(0) { $0 + $1.stats.requestCount })
 
-            // 混合事件流：一次调用留下两条事件（token 一条、请求一条），两条各自求和。
-            let mixed = HourlyAggregator().aggregate(
+            // 混合事件流：一次调用留下 token / 请求 / 性能三种事件，token 与请求各自求和，
+            // 性能只进 recentPerformance，绝不并入 TokenStats。
+            let mixed = DailyUsageAggregator().aggregate(
                 events: [
                     event("u1", nowMs - 60_000, input: 10, output: 5),
                     event("q1", nowMs - 60_000, input: 0, output: 0, requests: 1),
+                    performance("p1", nowMs - 60_000, output: 50, decodeMs: 1000),
                 ],
                 nowMs: nowMs, todayStartMs: todayStartMs
             )
             check("Agg.mixed.bothSummed",
                   mixed.today.inputTokens == 10 && mixed.today.outputTokens == 5 && mixed.today.requestCount == 1)
-            check("Agg.mixed.sameBucket",
-                  mixed.hourly[11].stats.requestCount == 1 && mixed.hourly[11].stats.inputTokens == 10)
+            check("Agg.mixed.performanceNotSummed",
+                  mixed.today.outputTokens == 5 && mixed.recentPerformance.sampleCount == 1)
+            check("Agg.mixed.pooledSpeed", mixed.recentPerformance.pooledTokensPerSecond == 50)
 
-            // 桶结构不变量：12 桶、步长 1h、索引 0 最旧 / 末位最新、左开右闭、末桶是完整一小时。
-            check("Agg.bucket.endMsAxis",
-                  snap.hourly.map(\.endMs) == (0..<HOUR_BUCKET_COUNT).map { nowMs - Int64(HOUR_BUCKET_COUNT - 1 - $0) * HOUR_MS })
-            check("Agg.bucket.eachSpansOneHour", snap.hourly.allSatisfy { $0.endMs - $0.startMs == HOUR_MS })
-            check("Agg.bucket.lastIsCompleteHourEndingNow", snap.hourly[HOUR_BUCKET_COUNT - 1].endMs == nowMs)
+            // 最近 10 次：p1 / p2 是更早的样本，必须被 p3…p12 挤掉；
+            // pooled 速度 = (3+…+12) / 10s = 75 / 10 = 7.5 tok/s；首字均值 = (1003+…+1012)/10 = 1007.5ms。
+            let perfEvents: [UsageEvent] = (1...12).reversed().map { i in
+                let output = i <= 2 ? 1000 : i
+                return performance("p\(i)", Int64(i), output: output, decodeMs: 1000, firstTokenMs: 1000 + i)
+            }
+            let perfSnap = DailyUsageAggregator().aggregate(events: perfEvents, nowMs: nowMs, todayStartMs: todayStartMs)
+            check("Agg.recent.limitTen", perfSnap.recentPerformance.sampleCount == 10)
+            check("Agg.recent.oldestDropped", perfSnap.recentPerformance.samples.first?.outputTokens == 3)
+            check("Agg.recent.chronological", perfSnap.recentPerformance.samples.map(\.outputTokens) == Array(3...12))
+            check("Agg.recent.pooledSpeed", abs((perfSnap.recentPerformance.pooledTokensPerSecond ?? 0) - 7.5) < 1e-9)
+            check("Agg.recent.meanFirstToken", abs((perfSnap.recentPerformance.meanFirstTokenMs ?? 0) - 1007.5) < 1e-9)
 
-            // 桶区间左开右闭。
-            let edge: [UsageEvent] = [
-                event("at-now", nowMs, input: 1),
-                event("exactly-1h", nowMs - HOUR_MS, input: 2),
-                event("just-inside-left", nowMs - 11 * HOUR_MS - 1, input: 4),
-                event("exactly-12h", nowMs - 12 * HOUR_MS, input: 8),
+            // 样本筛选：error / interrupted / 零输出 / 零解码耗时都不进均值；缺首字仍可算速度。
+            let noisy: [UsageEvent] = [
+                performance("ok", 1, output: 10, decodeMs: 1000, firstTokenMs: 500),
+                performance("err", 2, output: 100, decodeMs: 1000, finishReason: "error"),
+                performance("int", 3, output: 100, decodeMs: 1000, finishReason: "interrupted"),
+                performance("noout", 4, output: 0, decodeMs: 1000),
+                performance("nodecode", 5, output: 100, decodeMs: 0),
+                performance("nolat", 6, output: 5, decodeMs: 1000, firstTokenMs: nil),
             ]
-            let edgeSnap = HourlyAggregator().aggregate(events: edge, nowMs: nowMs, todayStartMs: todayStartMs)
-            let hours = edgeSnap.hourly
-            check("Agg.boundary.nowInLastBucket", hours[11].stats.inputTokens == 1)
-            check("Agg.boundary.exactly1hInBucket10", hours[10].stats.inputTokens == 2)
-            check("Agg.boundary.justInsideInBucket0", hours[0].stats.inputTokens == 4)
-            check("Agg.boundary.exactly12hExcluded", hours.reduce(0) { $0 + $1.stats.inputTokens } == 7)
-            check("Agg.boundary.leftOpenRightClosed", hours[11].endMs == nowMs && hours[11].startMs == nowMs - HOUR_MS)
-            check("Agg.boundary.oldestFirst", hours[0].endMs == nowMs - 11 * HOUR_MS)
-            // 6h 前的桶 idx=5 的右端是 now-6h
-            check("Agg.bucketIndexAxis", hours[5].endMs == nowMs - 6 * HOUR_MS)
+            let noisySnap = DailyUsageAggregator().aggregate(events: noisy, nowMs: nowMs, todayStartMs: todayStartMs)
+            check("Agg.recent.filtersUnusable", noisySnap.recentPerformance.sampleCount == 2)
+            check("Agg.recent.speedWithoutLatency", abs((noisySnap.recentPerformance.pooledTokensPerSecond ?? 0) - 7.5) < 1e-9)
+            check("Agg.recent.meanSkipsMissingLatency", noisySnap.recentPerformance.meanFirstTokenMs == 500)
 
-            // 空事件：结构完整、全零。
-            let emptySnap = HourlyAggregator().aggregate(events: [], nowMs: nowMs, todayStartMs: todayStartMs)
-            check("Agg.empty.structure", emptySnap.hourly.count == HOUR_BUCKET_COUNT)
-            check("Agg.empty.zeroed", emptySnap.today.isEmpty && emptySnap.last5h.isEmpty
-                && emptySnap.hourly.allSatisfy { $0.stats.isEmpty })
-            check("Agg.empty.zeroedRequests", emptySnap.today.requestCount == 0 && emptySnap.last5h.requestCount == 0
-                && emptySnap.hourly.allSatisfy { $0.stats.requestCount == 0 })
+            // 今日零点之前的性能样本同样丢弃。
+            let oldPerf = DailyUsageAggregator().aggregate(
+                events: [performance("old", -1, output: 50, decodeMs: 1000)],
+                nowMs: nowMs, todayStartMs: todayStartMs
+            )
+            check("Agg.recent.beforeTodayDropped", oldPerf.recentPerformance.isEmpty)
+
+            // 空事件：今日全零、没有性能行。
+            let emptySnap = DailyUsageAggregator().aggregate(events: [], nowMs: nowMs, todayStartMs: todayStartMs)
+            check("Agg.empty.zeroed", emptySnap.today.isEmpty)
+            check("Agg.empty.noRecentPerformance", emptySnap.recentPerformance.isEmpty)
+            check("Agg.empty.pooledSpeedNil", emptySnap.recentPerformance.pooledTokensPerSecond == nil)
+            check("Agg.empty.meanFirstTokenNil", emptySnap.recentPerformance.meanFirstTokenMs == nil)
+            check("Agg.empty.capturedAt", emptySnap.capturedAt == Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000))
+
+            // StepPerformance 语义：error / interrupted / 零值都不可用。
+            check("Perf.usable", StepPerformance(outputTokens: 1, decodeMs: 1).isUsable)
+            check("Perf.errorUnusable", !StepPerformance(outputTokens: 1, decodeMs: 1, finishReason: "error").isUsable)
+            check("Perf.interruptedUnusable", !StepPerformance(outputTokens: 1, decodeMs: 1, finishReason: "interrupted").isUsable)
+            check("Perf.zeroOutputUnusable", !StepPerformance(outputTokens: 0, decodeMs: 1).isUsable)
+            check("Perf.zeroDecodeUnusable", !StepPerformance(outputTokens: 1, decodeMs: 0).isUsable)
         }
 
         // MARK: - WireLogReader：增量契约 == 全量重扫
@@ -1086,14 +1110,17 @@ public enum SelfCheck {
 
             let nowMs = Int64(now.timeIntervalSince1970 * 1000)
             let boundary = WireLogReader(sessionsRoot: root.path).boundaryMs(now: now)
-            check("Reader.boundaryIsMinOf", boundary == min(WireLogReader(sessionsRoot: root.path).todayStartMs(now: now),
-                                                           nowMs - Int64(HOUR_BUCKET_COUNT) * HOUR_MS))
+            check("Reader.boundaryIsTodayStart",
+                  boundary == WireLogReader(sessionsRoot: root.path).todayStartMs(now: now))
 
             func line(_ model: String, _ tsMs: Int64, output: Int = 1) -> String {
                 #"{"type":"usage.record","agentId":"main","model":"\#(model)","usage":{"inputOther":10,"output":\#(output),"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":\#(tsMs)}"# + "\n"
             }
             func stepBeginLine(_ tsMs: Int64) -> String {
                 #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","turnId":"0","step":1},"time":\#(tsMs)}"# + "\n"
+            }
+            func stepEndLine(_ tsMs: Int64) -> String {
+                #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","turnId":"0","step":1,"finishReason":"end_turn","usage":{"inputOther":999,"output":8,"inputCacheRead":0,"inputCacheCreation":0},"llmFirstTokenLatencyMs":500,"llmServerDecodeMs":1000},"time":\#(tsMs)}"# + "\n"
             }
             func write(_ rel: String, _ content: String, mtime: Date = now) {
                 let url = root.appendingPathComponent(rel)
@@ -1180,7 +1207,7 @@ public enum SelfCheck {
             check("Reader.windowEviction", windowed.count == 1)
             check("Reader.windowEviction.content", windowed.first?.output == 200)
             check("Reader.windowParity", keys(windowed) == oracle("window"))
-            let earlier = Date(timeIntervalSince1970: TimeInterval(nowMs - HOUR_MS) / 1000)
+            let earlier = Date(timeIntervalSince1970: TimeInterval(nowMs - 3_600_000) / 1000)
             let rolledBack = rolling.events(now: earlier)
             check("Reader.clockRollbackParity", keys(rolledBack) == oracle("window", now: earlier))
 
@@ -1193,18 +1220,145 @@ public enum SelfCheck {
             check("Reader.blankLines.count", blankReader.events(now: now).count == 1)
             check("Reader.blankLines.parity", keys(blankReader.events(now: now)) == oracle("blank"))
 
-            // 两种事件行混在同一文件里：增量读取、去重、窗口淘汰对 `step.begin` 一视同仁，
-            // 且请求次数与 token 各自求和（token 只来自 usage.record 行）。
+            // 三种事件行混在同一文件里：增量读取、去重、窗口淘汰对 `step.begin` / `step.end`
+            // 一视同仁，且 token 仍只来自 usage.record 行。
             write("mixed/wd_m_111122223333/session_8/agents/main/wire.jsonl",
-                  line("DeepSeek/deepseek-flash", nowMs - 30_000) + stepBeginLine(nowMs - 25_000))
+                  line("DeepSeek/deepseek-flash", nowMs - 30_000)
+                      + stepBeginLine(nowMs - 25_000)
+                      + stepEndLine(nowMs - 20_000))
             let mixedReader = WireLogReader(sessionsRoot: root.appendingPathComponent("mixed").path)
             let mixedEvents = mixedReader.events(now: now)
-            check("Reader.mixedKinds.count", mixedEvents.count == 2)
+            check("Reader.mixedKinds.count", mixedEvents.count == 3)
             check("Reader.mixedKinds.parity", keys(mixedEvents) == oracle("mixed"))
             check("Reader.mixedKinds.requestsSummed", mixedEvents.reduce(0) { $0 + $1.requestCount } == 1)
+            check("Reader.mixedKinds.performanceKept", mixedEvents.compactMap(\.performance).count == 1)
             check("Reader.mixedKinds.tokensUnaffected",
                   mixedEvents.reduce(0) { $0 + $1.stats.inputTokens } == 10
                       && mixedEvents.reduce(0) { $0 + $1.stats.outputTokens } == 1)
+        }
+
+        // MARK: - WireLogReader：目录项缓存失效后仍等价全量（ADR-0004 Amendment）
+
+        do {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-dircache-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+            func line(_ tsMs: Int64, output: Int = 1) -> String {
+                #"{"type":"usage.record","agentId":"main","model":"DeepSeek/x","usage":{"inputOther":10,"output":\#(output),"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":\#(tsMs)}"# + "\n"
+            }
+            func write(_ rel: String, _ content: String) {
+                let url = root.appendingPathComponent(rel)
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(content.utf8).write(to: url)
+            }
+            func append(_ rel: String, _ content: String) {
+                guard let handle = try? FileHandle(forWritingTo: root.appendingPathComponent(rel)) else { return }
+                defer { try? handle.close() }
+                handle.seekToEndOfFile()
+                handle.write(Data(content.utf8))
+            }
+            func keys(_ events: [UsageEvent]) -> Set<String> { Set(events.map(\.dedupeKey)) }
+            /// 期望值：同一份文件状态，换一个全新 reader 全量读取。
+            func oracle() -> Set<String> {
+                keys(WireLogReader(sessionsRoot: root.path).events(now: now))
+            }
+
+            let reader = WireLogReader(sessionsRoot: root.path)
+            write("wd_a/session_1/agents/main/wire.jsonl", line(nowMs - 50_000))
+            check("DirCache.initial", reader.events(now: now).count == 1)
+
+            // 新 agent 目录：父目录 mtime 变化 → 缓存必须重列，新文件被读到。
+            write("wd_a/session_1/agents/agent-2/wire.jsonl", line(nowMs - 40_000))
+            let newAgent = reader.events(now: now)
+            check("DirCache.newSiblingDir", newAgent.count == 2 && keys(newAgent) == oracle())
+
+            // 新 workspace / session：顶层目录 mtime 变化 → 逐层发现。
+            write("wd_b/session_2/agents/main/wire.jsonl", line(nowMs - 30_000))
+            let newWorkspace = reader.events(now: now)
+            check("DirCache.newWorkspace", newWorkspace.count == 3 && keys(newWorkspace) == oracle())
+
+            // 缓存命中路径上的追加：目录 mtime 不变，新行仍要被读出来。
+            append("wd_a/session_1/agents/main/wire.jsonl", line(nowMs - 20_000))
+            let appended = reader.events(now: now)
+            check("DirCache.appendWithoutDirChange", appended.count == 4 && keys(appended) == oracle())
+
+            // 同目录下的其它 .jsonl 不改变结论。
+            write("wd_a/session_1/agents/agent-2/other.jsonl", line(nowMs - 10_000))
+            let others = reader.events(now: now)
+            check("DirCache.ignoresOtherFiles", others.count == 4 && keys(others) == oracle())
+
+            // 目录删除：缓存条目与它贡献的事件一起退休。
+            try? fm.removeItem(at: root.appendingPathComponent("wd_b"))
+            let removed = reader.events(now: now)
+            check("DirCache.removedWorkspace", removed.count == 3 && keys(removed) == oracle())
+
+            // 缓存命中路径上的截断：目录 mtime 不变，文件变短 → 旧事件作废并重读。
+            write("wd_a/session_1/agents/main/wire.jsonl", line(nowMs - 5_000))
+            let truncated = reader.events(now: now)
+            check("DirCache.truncationOnCacheHit", truncated.count == 2 && keys(truncated) == oracle())
+
+            // mtime 剪枝：新目录里 mtime 早于边界的文件既不进入结果，也不污染缓存。
+            let boundary = reader.boundaryMs(now: now)
+            let stale = root.appendingPathComponent("wd_c/session_3/agents/main/wire.jsonl")
+            try? fm.createDirectory(at: stale.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(line(nowMs - 30_000).utf8).write(to: stale)
+            try? fm.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: Double(boundary) / 1000 - 3600)],
+                ofItemAtPath: stale.path
+            )
+            let pruned = reader.events(now: now)
+            check("DirCache.pruneUnaffected", pruned.count == 2 && keys(pruned) == oracle())
+        }
+
+        // MARK: - 能耗：网络会话不落盘
+
+        do {
+            let configuration = URLSessionHTTPClient.ephemeralConfiguration()
+            check("HTTP.noURLCache", configuration.urlCache == nil)
+            check("HTTP.reloadIgnoringCache", configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+            check("HTTP.noCookieStorage", configuration.httpCookieStorage == nil)
+            check("HTTP.noCredentialStorage", configuration.urlCredentialStorage == nil)
+        }
+
+        // MARK: - 能耗：状态值未变不 publish
+
+        do {
+            let state = AppState()
+            var dailyEmissions = 0
+            var balanceEmissions = 0
+            var errorEmissions = 0
+            let dailySink = state.$daily.dropFirst().sink { _ in dailyEmissions += 1 }
+            let balanceSink = state.$balances.dropFirst().sink { _ in balanceEmissions += 1 }
+            let errorSink = state.$lastDailyError.dropFirst().sink { _ in errorEmissions += 1 }
+
+            let snap = DailyUsageSnapshot(
+                today: TokenStats(inputTokens: 1, outputTokens: 2),
+                capturedAt: now
+            )
+            state.setDaily(snap)
+            state.setDaily(snap)
+            check("State.daily.dedupedPublish", dailyEmissions == 1)
+
+            state.setDailyError("扫描失败")
+            state.setDailyError("扫描失败")
+            check("State.dailyError.dedupedPublish", errorEmissions == 1)
+
+            let outcome = BalanceRefreshOutcome(
+                balances: [.deepseek: ProviderBalanceState(provider: .deepseek)],
+                configMissing: false,
+                defaultModel: nil
+            )
+            state.applyBalance(outcome)
+            state.applyBalance(outcome)
+            check("State.balances.dedupedPublish", balanceEmissions == 1)
+            check("State.balances.applied", state.balances[.deepseek]?.provider == .deepseek)
+
+            dailySink.cancel()
+            balanceSink.cancel()
+            errorSink.cancel()
         }
 
         // MARK: - LiveDailyUsageSource（reader + aggregator 串起来）
@@ -1221,6 +1375,7 @@ public enum SelfCheck {
                 #"{"type":"usage.record","agentId":"agent-0","model":"OpenCode Go/deepseek-v4.1-flash","usage":{"inputOther":20,"output":7,"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":\#(nowMs - 20_000)}"#,
                 #"{"type":"usage.record","agentId":"main","model":"agent-loop","usage":{"inputOther":3,"output":1,"inputCacheRead":0,"inputCacheCreation":0},"usageScope":"turn","time":\#(nowMs - 10_000)}"#,
                 #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","turnId":"0","step":4},"time":\#(nowMs - 9_000)}"#,
+                #"{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","turnId":"0","step":4,"finishReason":"end_turn","usage":{"inputOther":999,"output":8,"inputCacheRead":0,"inputCacheCreation":0},"llmFirstTokenLatencyMs":500,"llmServerDecodeMs":1000},"time":\#(nowMs - 8_000)}"#,
             ].joined(separator: "\n") + "\n"
             try? Data(content.utf8).write(to: file)
 
@@ -1240,6 +1395,12 @@ public enum SelfCheck {
             // 请求次数不随 token 走：3 条 usage.record + 1 条 step.begin → 只有 1 次请求。
             check("DailySource.requestCount", snap?.today.requestCount == 1)
             check("DailySource.requestCount.notUsageRecordCount", snap?.today.requestCount != 3)
+            // step.end 的 usage 是重复记录：不能把它的 999 输入 / 8 输出并进今日 token。
+            check("DailySource.stepEndDoesNotAddTokens",
+                  snap?.today.inputTokens == 33 && snap?.today.outputTokens == 13)
+            check("DailySource.recentPerformance", snap?.recentPerformance.sampleCount == 1)
+            check("DailySource.pooledSpeed", snap?.recentPerformance.pooledTokensPerSecond == 8)
+            check("DailySource.firstToken", snap?.recentPerformance.meanFirstTokenMs == 500)
         }
 
         // MARK: - Caffeinate / Countdown
@@ -1565,14 +1726,13 @@ public enum SelfCheck {
                 QuotaWindow(id: "monthly", label: "月度", usedPercent: 13, status: "ok", resetsAt: now.addingTimeInterval(26 * 86_400)),
             ]
             let ocOK = BalanceResult(provider: .opencodeGo, balance: 16, currency: .percent, usedPercent: 16, quotaWindows: windows)
-            // 用量只有合并的一份：today 与「后 5 桶」刻意给不同值，好把两行区分开。
-            let lastBucketStats = TokenStats(inputTokens: 1_000, outputTokens: 20, cacheReadTokens: 4_000, requestCount: 9)
+            // 用量只有合并的一份：今日 token / 请求 + 最近 3 次性能（刻意不足 10 次，验证行首写实际数）。
+            let performanceSamples = (1...3).map { _ in
+                StepPerformance(outputTokens: 100, decodeMs: 1000, firstTokenMs: 4400, finishReason: "end_turn")
+            }
             let daily = DailyUsageSnapshot(
                 today: TokenStats(inputTokens: 18_938, outputTokens: 187, cacheReadTokens: 145_024, requestCount: 137),
-                hourly: (0..<HOUR_BUCKET_COUNT).map { index in
-                    HourBucket(startMs: 0, endMs: 0,
-                               stats: index == HOUR_BUCKET_COUNT - 1 ? lastBucketStats : TokenStats())
-                },
+                recentPerformance: RecentPerformance(samples: performanceSamples),
                 capturedAt: now
             )
 
@@ -1667,21 +1827,18 @@ public enum SelfCheck {
             ])
 
             // 用量：只有一份合并块，位于**全部** provider section 之后、「菜单栏显示」之前。
-            // 每行五段，第一段是请求次数（`step.begin` 行数）。
+            // 第一行是今日 token / 请求；第二行是最近 N 次性能（样本不足 10 次时写实际数）。
             let todayRow = "今日 · 请求 137 · ↑18.9K · ↓187 · ⚡145.0K · 🎯88%"
-            let last5hRow = "近 5h · 请求 9 · ↑1.0K · ↓20 · ⚡4.0K · 🎯80%"
+            let performanceRow = "近3次 · 100 tok/s · 首字 4.4s"
             check("Menu.usage.todayRow", titles.contains(todayRow))
-            check("Menu.usage.last5hRow", titles.contains(last5hRow))
-            check("Menu.usage.requestsLeadTheRow",
-                  todayRow.hasPrefix("今日 · 请求 ") && last5hRow.hasPrefix("近 5h · 请求 "))
-            check("Menu.usage.requestsExactlyOnce",
-                  todayRow.components(separatedBy: "请求").count == 2
-                      && last5hRow.components(separatedBy: "请求").count == 2)
+            check("Menu.usage.performanceRow", titles.contains(performanceRow))
+            check("Menu.usage.requestsLeadTheRow", todayRow.hasPrefix("今日 · 请求 "))
+            check("Menu.usage.requestsExactlyOnce", todayRow.components(separatedBy: "请求").count == 2)
             check("Menu.usage.exactlyOneTodayRow", titles.filter { $0.hasPrefix("今日") }.count == 1)
-            check("Menu.usage.exactlyOneLast5hRow", titles.filter { $0.hasPrefix("近 5h") }.count == 1)
-            // provider section 里不再有各自的用量行：全菜单只有这两行用量。
+            check("Menu.usage.exactlyOnePerformanceRow", titles.filter { $0.hasPrefix("近") }.count == 1)
+            // provider section 里不再有各自的用量行：全菜单只有今日 + 性能两行。
             check("Menu.usage.noPerProviderUsage",
-                  titles.filter { $0.hasPrefix("今日") || $0.hasPrefix("近 5h") }.count == 2)
+                  titles.filter { $0.hasPrefix("今日") || $0.hasPrefix("近") }.count == 2)
             // 「其他」行彻底消失（已经没有「未匹配」这个概念）。
             check("Menu.usage.noOtherRow", !titles.contains { $0.contains("其他") })
             check("Menu.usage.noUnmatchedBucketRow", !titles.contains { $0.hasPrefix("其他 ·") })
@@ -1690,19 +1847,39 @@ public enum SelfCheck {
                let barIdx = titles.firstIndex(of: "菜单栏显示") {
                 check("Menu.usage.afterAllProviderSections", todayIdx > lastProviderIdx)
                 check("Menu.usage.beforeMenuBarSelection", todayIdx < barIdx)
-                check("Menu.usage.last5hDirectlyAfterToday", titles[todayIdx + 1] == last5hRow)
+                check("Menu.usage.performanceDirectlyAfterToday", titles[todayIdx + 1] == performanceRow)
                 // 用量块之后再没有进度条行 —— 用量行确实脱离了 provider section。
                 check("Menu.usage.noBarsAfterUsageBlock", items[todayIdx...].allSatisfy { $0.usageBar == nil })
             } else {
                 check("Menu.usage.blockLocated", false)
             }
 
-            // 空用量也照常渲染一份合并块（全零，含请求次数 0），不会因为「没有归属」而消失。
-            let emptyDaily = DailyUsageSnapshot(today: TokenStats(), hourly: [], capturedAt: now)
+            // 空用量：今日行照常显示全零；没有性能样本时第二行整行隐藏。
+            let emptyDaily = DailyUsageSnapshot(today: TokenStats(), capturedAt: now)
             let emptyTitles = StatusBarPresenter.renderMenu(.init(daily: emptyDaily), now: now).map(\.title)
-            check("Menu.usage.emptyStillRendersCombined",
-                  emptyTitles.contains("今日 · 请求 0 · ↑0 · ↓0 · ⚡0 · 🎯0%")
-                  && emptyTitles.contains("近 5h · 请求 0 · ↑0 · ↓0 · ⚡0 · 🎯0%"))
+            check("Menu.usage.emptyStillRendersToday", emptyTitles.contains("今日 · 请求 0 · ↑0 · ↓0 · ⚡0 · 🎯0%"))
+            check("Menu.usage.emptyHidesPerformance", !emptyTitles.contains { $0.hasPrefix("近") })
+
+            // 满 10 个样本：行首写 `近10次`；首字 ≥10s 取整。
+            let tenSamples = (1...10).map { _ in
+                StepPerformance(outputTokens: 50, decodeMs: 1000, firstTokenMs: 10_000, finishReason: "end_turn")
+            }
+            let tenDaily = DailyUsageSnapshot(
+                today: TokenStats(), recentPerformance: RecentPerformance(samples: tenSamples), capturedAt: now
+            )
+            let tenTitles = StatusBarPresenter.renderMenu(.init(daily: tenDaily), now: now).map(\.title)
+            check("Menu.usage.tenSamples", tenTitles.contains("近10次 · 50 tok/s · 首字 10s"))
+
+            // 缺首字延迟时只显示速度，不显示 `首字 —`。
+            let speedOnlyDaily = DailyUsageSnapshot(
+                today: TokenStats(),
+                recentPerformance: RecentPerformance(samples: [
+                    StepPerformance(outputTokens: 20, decodeMs: 1000, firstTokenMs: nil),
+                ]),
+                capturedAt: now
+            )
+            let speedOnlyTitles = StatusBarPresenter.renderMenu(.init(daily: speedOnlyDaily), now: now).map(\.title)
+            check("Menu.usage.speedOnly", speedOnlyTitles.contains("近1次 · 20 tok/s"))
 
             // is_available: false → 仍展示金额，并追加 ⚠。
             let unavailable = BalanceResult(provider: .deepseek, balance: 65.92, currency: .cny, isAvailable: false)
@@ -1893,7 +2070,6 @@ public enum SelfCheck {
         do {
             let daily = DailyUsageSnapshot(
                 today: TokenStats(inputTokens: 100, outputTokens: 50, cacheReadTokens: 200),
-                hourly: [],
                 capturedAt: now
             )
             let dsOK = BalanceResult(provider: .deepseek, balance: 65.92, currency: .cny, isAvailable: true)
@@ -2196,6 +2372,10 @@ public enum SelfCheck {
             check("Cleanup.shortId", CleanupPresenter.shortSessionId("session_10b4773e-4a3c-4158-893d-5e6a80273c84") == "session_10b4773e")
             check("Cleanup.shortId.short", CleanupPresenter.shortSessionId("session_abc") == "session_abc")
             check("Cleanup.shortId.other", CleanupPresenter.shortSessionId("not-a-session-id") == "not-a-session-id")
+
+            check("Cleanup.shortAttachmentId",
+                  CleanupPresenter.shortAttachmentId("f_529749aa-8d5d-42c1-8820-a0e01e632d8a") == "f_529749aa")
+            check("Cleanup.shortAttachmentId.other", CleanupPresenter.shortAttachmentId("abc") == "abc")
         }
 
         // MARK: - CleanupPresenter（预览 / 诊断 / 完成文案）
@@ -2341,6 +2521,74 @@ public enum SelfCheck {
                   CleanupPresenter.previewContent(plan: issuePlan, policy: policy, now: now, desktopRunning: false)
                       .info.contains("工作区注册表读取失败"))
 
+            // 附件：只有附件可回收时也是可确认弹窗；单独一节、带原名与短 id。
+            let attachmentA = AttachmentRecord(
+                id: "f_529749aa-8d5d-42c1-8820-a0e01e632d8a",
+                file: URL(fileURLWithPath: "/tmp/f_529749aa"),
+                name: "IMG_20261012_174041.heic",
+                byteSize: 11_700_654,
+                createdAtMs: nowMs - 40 * 60_000
+            )
+            let attachmentB = AttachmentRecord(
+                id: "f_9f57909d-7600-402f-b68d-603c0d7fbea0",
+                file: URL(fileURLWithPath: "/tmp/f_9f57909d"),
+                name: nil,
+                byteSize: 1024,
+                createdAtMs: nowMs - 90 * 60_000
+            )
+            let attachmentOnly = CleanupPlan(
+                groups: [], orphanEventJournals: [], fileHistoryZombieIds: [],
+                totalSessionCount: 0, totalBytes: 0, oldestAgeDays: 0,
+                deletionCount: 0, reclaimableBytes: 0,
+                attachmentDeletions: [attachmentA, attachmentB],
+                attachmentTotalCount: 2,
+                attachmentTotalBytes: 11_701_678
+            )
+            let attachmentPreview = CleanupPresenter.previewContent(
+                plan: attachmentOnly, policy: policy, now: now, desktopRunning: false
+            )
+            check("Cleanup.preview.attachmentOnlyConfirmable", attachmentPreview.confirmable)
+            check("Cleanup.preview.attachmentSummary",
+                  attachmentPreview.info.contains("没有可删除的 session")
+                      && attachmentPreview.info.contains("将回收 2 个附件（11.2 MB）"))
+            check("Cleanup.preview.attachmentListing",
+                  attachmentPreview.detail == "── 附件（2 个 · 11.2 MB）\n"
+                      + "[将回收] 11.2 MB · IMG_20261012_174041.heic（f_529749aa）\n"
+                      + "[将回收] 1.0 KB · f_9f57909d")
+            let attachmentSkippedPreview = CleanupPresenter.previewContent(
+                plan: attachmentOnly, policy: policy, now: now, desktopRunning: true
+            )
+            check("Cleanup.preview.attachmentSkippedSummary",
+                  attachmentSkippedPreview.info.contains("有 2 个附件可回收")
+                      && attachmentSkippedPreview.info.contains("本次跳过"))
+            check("Cleanup.preview.attachmentSkippedListing",
+                  attachmentSkippedPreview.detail?.contains("[本次跳过] 11.2 MB") == true)
+
+            // 附件阶段被跳过（索引损坏 / 引用读不全）：无可删项时写进诊断，不弹确认。
+            let attachmentIssuePlan = CleanupPlan(
+                groups: [], orphanEventJournals: [], fileHistoryZombieIds: [],
+                totalSessionCount: 0, totalBytes: 0, oldestAgeDays: 0,
+                deletionCount: 0, reclaimableBytes: 0,
+                attachmentTotalCount: 3, attachmentTotalBytes: 1024,
+                attachmentIssue: "file/index.json 不是合法的 JSON 对象"
+            )
+            let attachmentIssueContent = CleanupPresenter.previewContent(
+                plan: attachmentIssuePlan, policy: policy, now: now, desktopRunning: false
+            )
+            check("Cleanup.preview.attachmentIssueDiagnostic",
+                  !attachmentIssueContent.confirmable
+                      && attachmentIssueContent.info.contains("附件清理已跳过：file/index.json 不是合法的 JSON 对象"))
+            // 没有可回收附件、但仓库里有文件：诊断要说清「都被引用」，而不是让人以为没扫到。
+            let allReferenced = CleanupPlan(
+                groups: [], orphanEventJournals: [], fileHistoryZombieIds: [],
+                totalSessionCount: 0, totalBytes: 0, oldestAgeDays: 0,
+                deletionCount: 0, reclaimableBytes: 0,
+                attachmentTotalCount: 4, attachmentTotalBytes: 2048
+            )
+            check("Cleanup.preview.attachmentAllReferenced",
+                  CleanupPresenter.previewContent(plan: allReferenced, policy: policy, now: now, desktopRunning: false)
+                      .info.contains("附件仓库现有 4 个文件（2.0 KB），均仍被现存会话引用"))
+
             // 完成文案：一行结果 + 一行产物计数（0 也照写）；有失败时列出前 3 条路径。
             let clean = CleanupOutcome(
                 deletedSessionCount: 3, deletedEventJournalCount: 2, reclaimedBytes: 21_700_000,
@@ -2384,6 +2632,28 @@ public enum SelfCheck {
             check("Cleanup.completion.failureCount", failedContent.info.contains("4 个操作失败"))
             check("Cleanup.completion.failurePathsFirstThree",
                   failedContent.detail == "失败：/a（Permission denied）\n失败：/b（x）\n失败：/c（y）")
+
+            let attachmentOutcome = CleanupOutcome(
+                deletedSessionCount: 0, deletedEventJournalCount: 0, reclaimedBytes: 0,
+                fileHistoryIdsRemoved: 0, indexRecordsRemoved: 0, failures: [],
+                deletedAttachmentCount: 2, reclaimedAttachmentBytes: 11_701_678,
+                attachmentIndexRecordsRemoved: 2
+            )
+            let attachmentDone = CleanupPresenter.completionContent(attachmentOutcome)
+            check("Cleanup.completion.attachments",
+                  attachmentDone.info.contains("附件 2 个（释放 11.2 MB）")
+                      && attachmentDone.info.contains("file/index.json 移除 2 条记录"))
+            let attachmentSkippedOutcome = CleanupOutcome(
+                deletedSessionCount: 0, deletedEventJournalCount: 0, reclaimedBytes: 0,
+                fileHistoryIdsRemoved: 0, indexRecordsRemoved: 0, failures: [],
+                attachmentActionsSkipped: true,
+                attachmentIssue: "无法完整读取会话对附件的引用"
+            )
+            let attachmentSkippedContent = CleanupPresenter.completionContent(attachmentSkippedOutcome)
+            check("Cleanup.completion.attachmentSkip",
+                  attachmentSkippedContent.info.contains("本次不会回收附件"))
+            check("Cleanup.completion.attachmentIssue",
+                  attachmentSkippedContent.info.contains("附件索引未改动：无法完整读取会话对附件的引用"))
 
             let missing = CleanupPresenter.missingRootContent(path: "/Users/x/.kimi-code/sessions")
             check("Cleanup.missingRoot.content",
@@ -2872,6 +3142,135 @@ public enum SelfCheck {
                     check("Cleanup.noChange.keptSession", exists(root, "sessions/\(bucket)/session_live1"))
                     check("Cleanup.noChange.keptJournal", exists(root, "server/events/session_live1.jsonl"))
                 }
+            }
+
+            // 附件仓库：无主 blob 回收 + 索引修剪 + 30 分钟保护 + 被删会话的引用不算主人。
+            do {
+                let root = makeRoot("attachments")
+                let bucket = "wd_att_111111111111"
+                let recentRef = "f_11111111-1111-4111-8111-111111111111"
+                let orphan = "f_22222222-2222-4222-8222-222222222222"
+                let fresh = "f_33333333-3333-4333-8333-333333333333"
+                let doomedRef = "f_44444444-4444-4444-8444-444444444444"
+
+                write(root, "sessions/\(bucket)/session_recent1/state.json",
+                      state(cwd: "/w/att", updatedAt: nowMs - 60_000))
+                write(root, "sessions/\(bucket)/session_recent1/agents/main/wire.jsonl",
+                      "{\"type\":\"message\",\"file\":\"\(recentRef)\"}\n")
+                write(root, "sessions/\(bucket)/session_old0001/state.json",
+                      state(cwd: "/w/att", updatedAt: nowMs - 30 * dayMs))
+                write(root, "sessions/\(bucket)/session_old0001/agents/main/wire.jsonl",
+                      "{\"type\":\"message\",\"file\":\"\(doomedRef)\"}\n")
+
+                writeBytes(root, "files/\(recentRef)", 100)
+                writeBytes(root, "files/\(orphan)", 200)
+                writeBytes(root, "files/\(fresh)", 300)
+                writeBytes(root, "files/\(doomedRef)", 400)
+
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                let oldStamp = "2020-01-01T00:00:00.000Z"
+                let freshStamp = iso.string(from: Date(timeIntervalSince1970: Double(nowMs - 60_000) / 1000))
+                let indexFiles = [
+                    "{\"id\":\"\(recentRef)\",\"name\":\"screenshot.png\",\"media_type\":\"image/png\",\"size\":100,\"created_at\":\"\(oldStamp)\"}",
+                    "{\"id\":\"\(orphan)\",\"name\":\"image.png\",\"media_type\":\"image/png\",\"size\":200,\"created_at\":\"\(oldStamp)\"}",
+                    "{\"id\":\"\(fresh)\",\"name\":\"shot.png\",\"media_type\":\"image/png\",\"size\":300,\"created_at\":\"\(freshStamp)\"}",
+                    "{\"id\":\"\(doomedRef)\",\"name\":\"IMG_0001.heic\",\"media_type\":\"image/heic\",\"size\":400,\"created_at\":\"\(oldStamp)\"}",
+                ]
+                let originalAttachmentIndex = "{\"version\":1,\"extra_field\":\"keep\",\"files\":["
+                    + indexFiles.joined(separator: ",") + "]}"
+                write(root, "file/index.json", originalAttachmentIndex)
+                write(root, "workspaces.json", "{\"version\":1,\"workspaces\":{},\"deleted_workspace_ids\":[]}")
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let policy = RetentionPolicy(keepCount: 1, retentionDays: 7)
+                let plan = syncResult { try await cleanup.scan(now: now, policy: policy) }.value
+                check("Cleanup.att.scanSucceeded", plan != nil)
+                if let plan {
+                    check("Cleanup.att.issueNil", plan.attachmentIssue == nil)
+                    check("Cleanup.att.totals",
+                          plan.attachmentTotalCount == 4 && plan.attachmentTotalBytes == 1000)
+                    // 排序按 id 字典序；fresh 在 30 分钟保护内，recent 的引用来自存活会话。
+                    check("Cleanup.att.deletions", plan.attachmentDeletions.map(\.id) == [orphan, doomedRef])
+                    check("Cleanup.att.reclaimable", plan.reclaimableAttachmentBytes == 600)
+                    check("Cleanup.att.nameFromIndex",
+                          plan.attachmentDeletions.first?.name == "image.png")
+                    check("Cleanup.att.sessionDeletion", plan.deletionItems.map(\.record.id) == ["session_old0001"])
+
+                    // 桌面端运行中：附件阶段整体跳过，blob 与索引都不动。
+                    let skipped = sync {
+                        await cleanup.apply(plan: plan, now: now, allowAttachmentCleanup: false)
+                    }
+                    check("Cleanup.att.skipFlag", skipped.attachmentActionsSkipped)
+                    check("Cleanup.att.skipNothingDeleted",
+                          skipped.deletedAttachmentCount == 0 && skipped.attachmentIndexRecordsRemoved == 0)
+                    check("Cleanup.att.skipBlobsKept",
+                          exists(root, "files/\(orphan)") && exists(root, "files/\(doomedRef)"))
+                    check("Cleanup.att.skipIndexUntouched",
+                          readText(root, "file/index.json") == originalAttachmentIndex)
+
+                    let outcome = sync { await cleanup.apply(plan: plan, now: now) }
+                    check("Cleanup.att.failuresEmpty", outcome.failures.isEmpty)
+                    check("Cleanup.att.deleted", outcome.deletedAttachmentCount == 2)
+                    check("Cleanup.att.reclaimed", outcome.reclaimedAttachmentBytes == 600)
+                    check("Cleanup.att.indexRemoved", outcome.attachmentIndexRecordsRemoved == 2)
+                    check("Cleanup.att.notSkipped", !outcome.attachmentActionsSkipped)
+                    check("Cleanup.att.orphanGone", !exists(root, "files/\(orphan)"))
+                    check("Cleanup.att.doomedRefGone", !exists(root, "files/\(doomedRef)"))
+                    check("Cleanup.att.referencedKept", exists(root, "files/\(recentRef)"))
+                    check("Cleanup.att.freshKept", exists(root, "files/\(fresh)"))
+
+                    let indexText = readText(root, "file/index.json") ?? ""
+                    let indexJSON = (try? JSONSerialization.jsonObject(with: Data(indexText.utf8))) as? [String: Any]
+                    let remaining = (indexJSON?["files"] as? [[String: Any]])?.compactMap { $0["id"] as? String }
+                    check("Cleanup.att.indexKeptReferenced",
+                          Set(remaining ?? []) == [recentRef, fresh])
+                    check("Cleanup.att.indexPreserved",
+                          (indexJSON?["version"] as? Int) == 1 && (indexJSON?["extra_field"] as? String) == "keep")
+                    check("Cleanup.att.indexBackup",
+                          ((try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("file").path)) ?? [])
+                              .contains { $0.hasPrefix("index.json.bak-") })
+                    check("Cleanup.att.indexTmpRemoved", !exists(root, "file/index.json.tmp"))
+                }
+            }
+
+            // 附件索引缺失 / 损坏：整轮跳过附件阶段，blob 与索引原样不动。
+            do {
+                let root = makeRoot("attachbad")
+                let bucket = "wd_attbad_111111111111"
+                let blob = "f_dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+                write(root, "sessions/\(bucket)/session_live1/state.json",
+                      state(cwd: "/w/bad", updatedAt: nowMs - 60_000))
+                writeBytes(root, "files/\(blob)", 64)
+                write(root, "file/index.json", "{not json")
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let plan = syncResult { try await cleanup.scan(now: now, policy: RetentionPolicy()) }.value
+                check("Cleanup.att.badIndex.issue", plan?.attachmentIssue != nil)
+                check("Cleanup.att.badIndex.noDeletions", plan?.attachmentDeletions.isEmpty == true)
+                check("Cleanup.att.badIndex.totals",
+                      plan?.attachmentTotalCount == 1 && plan?.attachmentTotalBytes == 64)
+                if let plan {
+                    let outcome = sync { await cleanup.apply(plan: plan, now: now) }
+                    check("Cleanup.att.badIndex.outcomeIssue", outcome.attachmentIssue != nil)
+                    check("Cleanup.att.badIndex.nothingDeleted", outcome.deletedAttachmentCount == 0)
+                    check("Cleanup.att.badIndex.indexUntouched", readText(root, "file/index.json") == "{not json")
+                    check("Cleanup.att.badIndex.blobKept", exists(root, "files/\(blob)"))
+                }
+            }
+
+            // 索引缺失（只有 files/）：同样整轮跳过，不凭目录内容瞎删。
+            do {
+                let root = makeRoot("attachnoindex")
+                let bucket = "wd_attnoidx_111111111111"
+                write(root, "sessions/\(bucket)/session_live1/state.json",
+                      state(cwd: "/w/noidx", updatedAt: nowMs - 60_000))
+                writeBytes(root, "files/f_eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", 16)
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let plan = syncResult { try await cleanup.scan(now: now, policy: RetentionPolicy()) }.value
+                check("Cleanup.att.noIndex.issue", plan?.attachmentIssue?.contains("未找到") == true)
+                check("Cleanup.att.noIndex.noDeletions", plan?.attachmentDeletions.isEmpty == true)
             }
 
             // sessions 根目录不存在：抛出的错误能被调用方区分出来。

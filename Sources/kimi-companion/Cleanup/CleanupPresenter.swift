@@ -48,6 +48,12 @@ public enum CleanupPresenter {
         return prefix + id.dropFirst(prefix.count).prefix(8)
     }
 
+    /// `f_529749aa-8d5d-…` → `f_529749aa`（附件列表里只留可辨认的前 8 位）。
+    public static func shortAttachmentId(_ id: String) -> String {
+        guard id.hasPrefix("f_") else { return String(id.prefix(12)) }
+        return "f_" + id.dropFirst(2).prefix(8)
+    }
+
     // MARK: - 预览
 
     /// 预览弹窗内容。
@@ -63,7 +69,8 @@ public enum CleanupPresenter {
     ) -> CleanupAlertContent {
         let hasSessions = plan.deletionCount > 0
         let hasWorkspaces = plan.workspaceRemovalCount > 0 || !plan.staleBucketIds.isEmpty
-        guard hasSessions || hasWorkspaces else {
+        let hasAttachments = !plan.attachmentDeletions.isEmpty
+        guard hasSessions || hasWorkspaces || hasAttachments else {
             return CleanupAlertContent(
                 title: previewTitle,
                 info: noDeletionDiagnostic(plan: plan, policy: policy),
@@ -86,12 +93,26 @@ public enum CleanupPresenter {
                 ? "\n有 \(plan.staleBucketIds.count) 个已移除工作区的空目录可清理；本次跳过。"
                 : "\n将清理 \(plan.staleBucketIds.count) 个已移除工作区的空目录。"
         }
+        if hasAttachments {
+            info += desktopRunning
+                ? "\n有 \(plan.attachmentDeletions.count) 个附件可回收"
+                    + "（\(humanBytes(plan.reclaimableAttachmentBytes))）；Kimi Code 桌面端正在运行，本次跳过。"
+                : "\n将回收 \(plan.attachmentDeletions.count) 个附件"
+                    + "（\(humanBytes(plan.reclaimableAttachmentBytes))）。"
+        }
         if desktopRunning && hasSessions { info += "\n" + runningWarning() }
         if let issue = plan.workspaceCatalogIssue {
             info += "\n⚠ 工作区注册表读取失败，本次不会移除空工作区：\(issue)"
         }
+        if let issue = plan.attachmentIssue {
+            info += "\n⚠ 附件清理已跳过：\(issue)"
+        }
 
-        let detail = [deletionListing(plan: plan, now: now), workspaceListing(plan: plan, desktopRunning: desktopRunning)]
+        let detail = [
+            deletionListing(plan: plan, now: now),
+            workspaceListing(plan: plan, desktopRunning: desktopRunning),
+            attachmentListing(plan: plan, desktopRunning: desktopRunning),
+        ]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
         return CleanupAlertContent(
@@ -116,6 +137,14 @@ public enum CleanupPresenter {
         }
         if let issue = plan.workspaceCatalogIssue {
             text += "\n工作区注册表读取失败：\(issue)"
+        }
+        if plan.attachmentTotalCount > 0 {
+            if let issue = plan.attachmentIssue {
+                text += "\n附件清理已跳过：\(issue)"
+            } else {
+                text += "\n附件仓库现有 \(plan.attachmentTotalCount) 个文件"
+                    + "（\(humanBytes(plan.attachmentTotalBytes))），均仍被现存会话引用。"
+            }
         }
         return text
     }
@@ -166,6 +195,19 @@ public enum CleanupPresenter {
         return lines.joined(separator: "\n")
     }
 
+    /// 将回收的附件（滚动区文本）。原始文件名比 id 好认，两者都给（同名的 `image.png` 很多）。
+    public static func attachmentListing(plan: CleanupPlan, desktopRunning: Bool = false) -> String {
+        guard !plan.attachmentDeletions.isEmpty else { return "" }
+        var lines = ["── 附件（\(plan.attachmentDeletions.count) 个 · \(humanBytes(plan.reclaimableAttachmentBytes))）"]
+        let prefix = desktopRunning ? "[本次跳过]" : "[将回收]"
+        for item in plan.attachmentDeletions {
+            let short = shortAttachmentId(item.id)
+            let label = item.name.map { "\($0)（\(short)）" } ?? short
+            lines.append("\(prefix) \(humanBytes(item.byteSize)) · \(label)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// 桌面端在运行时的一行警告。**只是警告，不禁用「确定」**（D4：清理由用户决定）。
     public static func runningWarning() -> String {
         "⚠ Kimi Code 桌面端正在运行，正在使用的会话可能受影响。"
@@ -174,6 +216,11 @@ public enum CleanupPresenter {
     /// 桌面端在运行时跳过工作区级动作的说明（预览 / 完成弹窗共用）。
     public static func workspaceSkipWarning() -> String {
         "Kimi Code 桌面端正在运行：本次不会移除空工作区，退出后再次清理即可。"
+    }
+
+    /// 桌面端在运行时跳过附件回收的说明（预览 / 完成弹窗共用）。
+    public static func attachmentSkipWarning() -> String {
+        "Kimi Code 桌面端正在运行：本次不会回收附件，退出后再次清理即可。"
     }
 
     // MARK: - 告知（无「确定 / 取消」）
@@ -205,12 +252,16 @@ public enum CleanupPresenter {
             + "file-history 清理 \(outcome.fileHistoryIdsRemoved) 条条目；"
             + "孤儿事件文件 \(outcome.deletedEventJournalCount) 个；"
             + "空 bucket \(outcome.deletedEmptyBucketCount) 个；"
-            + "空账本 \(outcome.deletedEmptyLedgerCount) 个"
+            + "空账本 \(outcome.deletedEmptyLedgerCount) 个；"
+            + "附件 \(outcome.deletedAttachmentCount) 个（释放 \(humanBytes(outcome.reclaimedAttachmentBytes))）；"
+            + "file/index.json 移除 \(outcome.attachmentIndexRecordsRemoved) 条记录"
         if outcome.workspaceActionsSkipped { info += "\n" + workspaceSkipWarning() }
+        if outcome.attachmentActionsSkipped { info += "\n" + attachmentSkipWarning() }
         if outcome.removedWorkspaceCount > 0 {
             info += "\n工作区列表可能需要重启 Kimi Code 后才会刷新。"
         }
         if let issue = outcome.workspaceCatalogIssue { info += "\n工作区注册表未改动：\(issue)" }
+        if let issue = outcome.attachmentIssue { info += "\n附件索引未改动：\(issue)" }
         if outcome.skippedWorkspaceCount > 0 {
             info += "\n\(outcome.skippedWorkspaceCount) 个工作区因仍有 session 未移除。"
         }

@@ -21,12 +21,22 @@ public struct LiveBalanceSource: BalanceSource {
             return .allFailed(.configUnreadable("config.toml 解析失败"), now: now)
         case .loaded(let cfg):
             let creds = TomlCredentialSource(config: cfg)
-            var out: [ProviderID: ProviderCapture] = [:]
-            for pid in ProviderID.supported {
-                out[pid] = await captureOne(pid, cfg: cfg, creds: creds)
+            // 三个 provider 并发抓：单个 provider 的失败仍被 `captureOne` 收敛成 `ProviderCapture(failure:)`，
+            // 互不影响；并发只是让「最慢的一个」不再把其余请求串行拖长（moonshot 的 TLS 握手实测最慢）。
+            let perProvider = await withTaskGroup(of: (ProviderID, ProviderCapture).self) { group in
+                for pid in ProviderID.supported {
+                    group.addTask {
+                        (pid, await captureOne(pid, cfg: cfg, creds: creds))
+                    }
+                }
+                var merged: [ProviderID: ProviderCapture] = [:]
+                for await (pid, capture) in group {
+                    merged[pid] = capture
+                }
+                return merged
             }
             return BalanceCapture(
-                perProvider: out,
+                perProvider: perProvider,
                 configMissing: false,
                 defaultModel: cfg.defaultModel,
                 capturedAt: now
@@ -87,12 +97,12 @@ public struct LiveBalanceSource: BalanceSource {
     }
 }
 
-/// 生产 `DailyUsageSource`：持有 `WireLogReader` + `HourlyAggregator`。
+/// 生产 `DailyUsageSource`：持有 `WireLogReader` + `DailyUsageAggregator`。
 public struct LiveDailyUsageSource: DailyUsageSource {
     public let reader: WireLogReader
-    public let aggregator: HourlyAggregator
+    public let aggregator: DailyUsageAggregator
 
-    public init(reader: WireLogReader, aggregator: HourlyAggregator = HourlyAggregator()) {
+    public init(reader: WireLogReader, aggregator: DailyUsageAggregator = DailyUsageAggregator()) {
         self.reader = reader
         self.aggregator = aggregator
     }

@@ -29,9 +29,10 @@ public final class AppState: ObservableObject, @unchecked Sendable {
     public init() {}
 
     /// 一次写入完整 Balance Refresh Outcome；逐 provider 的合并细节不泄漏给调用方。
+    /// 值未变时不 publish：Combine 的下游是整条渲染管线，无谓的发布会让它每分钟重跑一遍。
     public func applyBalance(_ outcome: BalanceRefreshOutcome) {
-        self.balances = outcome.balances
-        self.configMissing = outcome.configMissing
+        if self.balances != outcome.balances { self.balances = outcome.balances }
+        if self.configMissing != outcome.configMissing { self.configMissing = outcome.configMissing }
         // config 读不到时「default_model 是什么」没有新事实：保留上一次的解析结果与展示值，
         // 菜单栏由 `configMissing` 分支渲染 `?kimi`。
         guard !outcome.configMissing else { return }
@@ -40,8 +41,15 @@ public final class AppState: ObservableObject, @unchecked Sendable {
         if autoEnabled { applyAutoResolution(defaultModel: outcome.defaultModel) }
     }
 
-    public func setDaily(_ snap: DailyUsageSnapshot?) { self.daily = snap }
-    public func setDailyError(_ msg: String?) { self.lastDailyError = msg }
+    public func setDaily(_ snap: DailyUsageSnapshot?) {
+        guard snap != self.daily else { return }
+        self.daily = snap
+    }
+
+    public func setDailyError(_ msg: String?) {
+        guard msg != self.lastDailyError else { return }
+        self.lastDailyError = msg
+    }
     public func setCaffeinateSession(_ s: CaffeinateSession?) { self.caffeinateSession = s }
     public func setSelectedProvider(_ p: ProviderID) { self.selectedProvider = p }
 

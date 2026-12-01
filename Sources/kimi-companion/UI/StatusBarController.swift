@@ -92,9 +92,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
             guard let self else { return }
             Task { @MainActor in await self.controller.tick() }
         }
-        // 容忍 10% 抖动，让系统把这次唤醒与其他后台活动合并（timer coalescing / App Nap）。
-        // 余额展示对几秒延迟无感知，而精确唤醒会阻止系统合并。
-        t.tolerance = max(1, controller.intervalSeconds * 0.1)
+        // 容忍 50% 抖动，让系统把这次唤醒与其他后台活动合并（timer coalescing / App Nap）。
+        // 余额展示对几十秒延迟无感知（60s 档实际 60–90s 触发），而精确唤醒会阻止系统合并。
+        t.tolerance = max(1, controller.intervalSeconds * 0.5)
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -421,7 +421,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         let outcome = await cleanup.apply(
             plan: plan,
             now: Date(),
-            allowWorkspaceRemoval: !Self.isDesktopRunning()
+            allowWorkspaceRemoval: !Self.isDesktopRunning(),
+            allowAttachmentCleanup: !Self.isDesktopRunning()
         )
         CleanupAlertPresenter.present(CleanupPresenter.completionContent(outcome))
         // 删掉的 session 会影响用量（也影响正在跑的会话），因此按「立即刷新」同路径完整刷新一次。

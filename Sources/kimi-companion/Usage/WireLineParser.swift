@@ -1,14 +1,20 @@
 import Foundation
 
-/// `wire.jsonl` 单行解析：认 `usage.record`（token）与 `step.begin`（请求次数）两种行。
+/// `wire.jsonl` 单行解析：认 `usage.record`（token）、`step.begin`（请求次数）与
+/// `step.end`（性能观测）三种行。
 ///
-/// 一次模型调用在 wire 里留两条行（形状如下，`step.begin` 在前、`usage.record` 在后）：
+/// 一次模型调用在 wire 里留三条行（形状如下，`step.begin` 在发起前，
+/// `usage.record` 与 `step.end` 在返回后）：
 /// ```json
 /// {"type":"context.append_loop_event","agentId":"main",
 ///  "event":{"type":"step.begin","uuid":"1f6250fd-…","turnId":"0","step":1},"time":1794549319126}
 /// {"type":"usage.record","agentId":"main","model":"OpenCode Go/deepseek-v4.1-flash",
 ///  "usage":{"inputOther":18938,"output":187,"inputCacheRead":145024,"inputCacheCreation":0},
 ///  "usageScope":"turn","time":1794549322442}
+/// {"type":"context.append_loop_event","agentId":"main",
+///  "event":{"type":"step.end","uuid":"…","turnId":"0","step":1,"finishReason":"tool_use",
+///           "usage":{"inputOther":18938,"output":187,"inputCacheRead":145024,"inputCacheCreation":0},
+///           "llmFirstTokenLatencyMs":2918,"llmServerDecodeMs":1176},"time":1794549322442}
 /// ```
 /// 五条实测结论：
 /// 1. `time` 是 **epoch 毫秒**；文件里没有任何 ISO 时间字段（`usage.record` 上尤其没有）。
@@ -25,6 +31,9 @@ import Foundation
 ///    同一 step 内的重试（`turn.step.retrying`）不新开 `step.begin`，这部分尝试不计入。
 /// 5. 不读 `model` / `modelAlias` / `provider`：用量与请求数都已合并统计、不归属到 provider（ADR-0006），
 ///    parser 不解析任何归属字段。
+/// 6. `step.end` 里的 `usage` 与 `usage.record` 是同一次调用的重复记录：只取
+///    `llmServerDecodeMs` / `llmFirstTokenLatencyMs` / `finishReason` 与 `usage.output`
+///    参与速度计算，token 与请求次数一律记 0，**绝不**并入 `TokenStats`（否则双计）。
 public struct WireLineParser: Sendable {
     public init() {}
 
@@ -34,10 +43,12 @@ public struct WireLineParser: Sendable {
     ///   - relPath: 相对 sessions 根目录的 POSIX 路径，用作去重键的 file 段
     ///   - lineOffset: 该行在文件中的起始字节偏移，用作去重键的稳定序号
     public func parse(line: String, relPath: String, lineOffset: UInt64) -> UsageEvent? {
-        // 行预过滤：必须含两种行标识之一（一行可达 21 KB，先做零解析的拒否）。
-        // `context.append_loop_event` 的其它事件（content.part / tool.call / step.end）会通过这一关，
+        // 行预过滤：必须含三种行标识之一（一行可达 21 KB，先做零解析的拒否）。
+        // `context.append_loop_event` 的其它事件（content.part / tool.call）会通过这一关，
         // 但被下面的 `type` 判定挡掉。
-        guard line.contains("\"usage.record\"") || line.contains("\"step.begin\"") else { return nil }
+        guard line.contains("\"usage.record\"")
+            || line.contains("\"step.begin\"")
+            || line.contains("\"step.end\"") else { return nil }
         guard let data = line.data(using: .utf8) else { return nil }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         guard let tsMs = int64Value(json["time"]) else { return nil }
@@ -55,18 +66,45 @@ public struct WireLineParser: Sendable {
                 dedupeKey: "\(relPath):\(lineOffset)"
             )
         case "context.append_loop_event":
-            // 只有 `step.begin` 算一次请求；同一行族的 content.part / tool.call / step.end 一律不计。
             guard let event = json["event"] as? [String: Any],
-                  event["type"] as? String == "step.begin" else { return nil }
-            return UsageEvent(
-                tsMs: tsMs,
-                inputOther: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheCreation: 0,
-                requestCount: 1,
-                dedupeKey: "\(relPath):\(lineOffset)"
-            )
+                  let eventType = event["type"] as? String else { return nil }
+            switch eventType {
+            case "step.begin":
+                // 一次实际发起的调用：只贡献请求计数，token 全 0。
+                return UsageEvent(
+                    tsMs: tsMs,
+                    inputOther: 0,
+                    output: 0,
+                    cacheRead: 0,
+                    cacheCreation: 0,
+                    requestCount: 1,
+                    dedupeKey: "\(relPath):\(lineOffset)"
+                )
+            case "step.end":
+                // 性能观测：token / 请求次数都记 0，只把本次调用的输出量与耗时带出去。
+                let usage = event["usage"] as? [String: Any]
+                let decodeMs = optionalInt(event["llmServerDecodeMs"])
+                let firstTokenMs = optionalInt(event["llmFirstTokenLatencyMs"])
+                guard usage != nil || decodeMs != nil || firstTokenMs != nil else { return nil }
+                return UsageEvent(
+                    tsMs: tsMs,
+                    inputOther: 0,
+                    output: 0,
+                    cacheRead: 0,
+                    cacheCreation: 0,
+                    requestCount: 0,
+                    performance: StepPerformance(
+                        outputTokens: intValue(usage?["output"]),
+                        decodeMs: decodeMs ?? 0,
+                        firstTokenMs: firstTokenMs,
+                        finishReason: event["finishReason"] as? String
+                    ),
+                    dedupeKey: "\(relPath):\(lineOffset)"
+                )
+            default:
+                // 同一行族的 content.part / tool.call 等一律不计。
+                return nil
+            }
         default:
             return nil
         }
@@ -83,6 +121,12 @@ public struct WireLineParser: Sendable {
         if let s = v as? String, let i = Int64(s) { return i }
         return nil
     }
+
+    private func optionalInt(_ v: Any?) -> Int? {
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String, let i = Int(s) { return i }
+        return nil
+    }
 }
 
 public struct UsageEvent: Sendable, Equatable {
@@ -91,8 +135,10 @@ public struct UsageEvent: Sendable, Equatable {
     public let output: Int
     public let cacheRead: Int
     public let cacheCreation: Int
-    /// `1` = 一条 `step.begin`（发起一次调用）；`0` = 一条 `usage.record`（拿到一次调用的 usage）。
+    /// `1` = 一条 `step.begin`（发起一次调用）；`0` = 不是发起事件。
     public let requestCount: Int
+    /// `step.end` 才有的性能观测；`usage.record` / `step.begin` 为 nil。
+    public let performance: StepPerformance?
     public let dedupeKey: String
 
     public init(
@@ -102,6 +148,7 @@ public struct UsageEvent: Sendable, Equatable {
         cacheRead: Int,
         cacheCreation: Int,
         requestCount: Int = 0,
+        performance: StepPerformance? = nil,
         dedupeKey: String
     ) {
         self.tsMs = tsMs
@@ -110,6 +157,7 @@ public struct UsageEvent: Sendable, Equatable {
         self.cacheRead = cacheRead
         self.cacheCreation = cacheCreation
         self.requestCount = requestCount
+        self.performance = performance
         self.dedupeKey = dedupeKey
     }
 

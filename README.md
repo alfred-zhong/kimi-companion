@@ -1,6 +1,6 @@
 # kimi-companion
 
-Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock 图标），展示 **kimi-code desktop 所用第三方 Provider 的余额 / 配额**，以及一份**合并的** token 消耗统计。
+Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock 图标），展示 **kimi-code desktop 所用第三方 Provider 的余额 / 配额**，以及一份**合并的** token 消耗统计与最近 10 次性能。
 
 ## 功能
 
@@ -13,7 +13,8 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
   - `DeepSeek`：余额行
   - `OpenCode Go`：5h / 7d / 月度三窗口进度条行（各自重置倒计时）
   - `Kimi`：余额行
-  - `今日 · ↑输入 · ↓输出 · ⚡缓存读取 · 🎯hit%` / `近 5h · …`：**全部会话合并**的一份用量，不按 Provider 或模型区分
+  - `今日 · 请求 · ↑输入 · ↓输出 · ⚡缓存读取 · 🎯hit%`：**全部会话合并**的一份今日用量，不按 Provider 或模型区分
+  - `近N次 · 输出速度 · 首字延迟`：今日最近 10 次成功调用的性能（样本不足时写实际次数，无样本时隐藏整行）
   - `菜单栏显示 ▸`：切换菜单栏展示的 Provider（含「自动」：跟随 `default_model`）
   - `阻止系统休眠 ▸`：30 / 60 / 120 分钟 + 倒计时行 + 取消守护
   - `偏好…` / `立即刷新`
@@ -42,12 +43,13 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 3. `session_index.jsonl` 里指向已消失目录的行；
 4. `file-history/<桶>` 里目录已不存在的账本条目；
 5. **空工作区**：一个注册工作区在本次删除后所有 alias bucket 都没有会话目录时，从 `workspaces.json` 注销（同 root 的全部 alias 条目一起移除，id 写进 `deleted_workspace_ids`），并回收它的空 bucket 与空 `file-history` 账本。root 目录本身不删；重新打开该文件夹可恢复注册。
+6. **无主附件**：`~/.kimi-code/files/` 里没有任何现存会话引用的附件（聊天里粘贴 / 拖入的截图与图片），并从 `file/index.json` 摘掉对应条目。判据是「扫现存会话的 `wire.jsonl` / `media/meta` / `tasks` 输出等文本，出现过 `f_<id>` 才算有主」，再叠加一道 30 分钟保护（刚粘贴、日志还没落盘的不删）。只被本次删除的会话引用的附件也会一起回收；索引缺失 / 损坏时整轮跳过、只报原因。会话内 `media/` 的副本随会话目录一起删，不单独处理。
 
-逐项 best-effort（一个删不掉不影响其余的，失败路径在结果弹窗里上报）。`__global__.jsonl` 永不删；`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。`workspaces.json` 只在第 5 步受控读写：有改动才写，写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`，原子替换，且 apply 前重新读取、只注销「此刻仍为空」的工作区；文件缺失 / 损坏时跳过工作区移除，绝不重建。`session_index.jsonl` 同理，写前备份为 `session_index.jsonl.bak-<yyyyMMddHHmmss>`。
+逐项 best-effort（一个删不掉不影响其余的，失败路径在结果弹窗里上报）。`__global__.jsonl` 永不删；`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。`workspaces.json` 只在第 5 步受控读写：有改动才写，写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`，原子替换，且 apply 前重新读取、只注销「此刻仍为空」的工作区；文件缺失 / 损坏时跳过工作区移除，绝不重建。`session_index.jsonl` 同理，写前备份为 `session_index.jsonl.bak-<yyyyMMddHHmmss>`。`file/index.json` 只在第 6 步受控改写：先改索引再删 blob（索引写失败就整轮放弃，不留指向空文件的条目），写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`，保留未知字段。
 
-**Kimi Code 桌面端运行时只会删会话，不会注销工作区**（避免与它的整文件重写竞争）：预览与结果都会说明「退出后再次清理」。desktop 的工作区列表不会立即刷新，通常需要重启 Kimi Code 才能看到空工作区消失。
+**Kimi Code 桌面端运行时只会删会话**（避免与它的整文件重写竞争）：跳过工作区注销与附件回收，**不写** `workspaces.json` / `file/index.json`，预览与结果都会说明「退出后再次清理」。desktop 的工作区列表不会立即刷新，通常需要重启 Kimi Code 才能看到空工作区消失。
 
-**删除与注销不可撤销**（不进废纸篓、没有 undo）。决策与取舍见 `docs/adr/0007-session-cleanup-in-app.md` 与 `docs/adr/0009-empty-workspace-cleanup.md`。
+**删除与注销不可撤销**（不进废纸篓、没有 undo；附件删掉后，即使会话还在，那条消息的附件也打不开）。决策与取舍见 `docs/adr/0007-session-cleanup-in-app.md`、`docs/adr/0009-empty-workspace-cleanup.md` 与 `docs/adr/0015-attachment-cleanup.md`。
 
 ## 支持的 Provider
 
@@ -100,12 +102,12 @@ api_key = "sk-..."
 
 ## 用量数据来源
 
-token 消耗来自 kimi-code 的会话记录：`~/.kimi-code/sessions/<workspace>/<session>/agents/<agent>/wire.jsonl` 里的 `usage.record` 行。
+token 消耗来自 kimi-code 的会话记录：`~/.kimi-code/sessions/<workspace>/<session>/agents/<agent>/wire.jsonl` 里的 `usage.record` 行；请求次数来自 `step.begin`，性能观测来自 `step.end`。
 
-- **不区分 Provider 与模型**：只读记录的 `time` 与 `usage` 四个计数，`model` 字段完全不被读取。所有记录（含不匹配任何 Provider 的模型标识）都计入同一份合计（决策见 `docs/adr/0006-combined-usage.md`）。
-- 每条 `usage.record` 是**单次调用的增量**，直接求和，不做差分。
-- 读取是增量的：进程内维护每个文件的读取游标，每次只读自上次以来追加的字节；保留窗口为 `min(当日零点, now − 12h)`。游标不落盘，进程重启后首次刷新做一次全量。
-- 聚合出「今日」与「近 5h」（后 5 个滑动小时桶的并集），两者都是全部会话的合计。
+- **不区分 Provider 与模型**：只读记录的 `time`、`usage` 四个计数、`step.begin` 的发起标记与 `step.end` 的耗时字段，`model` 字段完全不被读取。所有记录（含不匹配任何 Provider 的模型标识）都计入同一份合计（决策见 `docs/adr/0006-combined-usage.md` / `0014-today-usage-and-recent-performance.md`）。
+- 每条 `usage.record` 是**单次调用的增量**，直接求和，不做差分；`step.end` 的 `usage` 与 `usage.record` 重复，**只取耗时 / 输出量算速度，不并入 token 合计**。
+- 读取是增量的：进程内维护每个文件的读取游标，每次只读自上次以来追加的字节；保留窗口为**本机时区当日零点**。游标不落盘，进程重启后首次刷新做一次全量。
+- 聚合出「今日」token / 请求，以及今日最近 10 次成功调用的 pooled 输出速度与首字延迟；两者都是全部会话的合计。
 
 ## 编译与运行
 
@@ -152,7 +154,7 @@ swift run kimi-companion --self-check
 - **仅本机 ad-hoc 签名**（`codesign --force --deep --sign -`），未做 Developer ID 公证，不适合分发。
 - **构建环境是 Command Line Tools only**：`xcodebuild` 不可用；SwiftUI 视图状态用 `ObservableObject` + `@ObservedObject`（`@State` 等宏展开的 property wrapper 在缺少 `libSwiftUIMacros.dylib` 的 CLT 环境下编不过）。
 - **日志时间戳依赖时钟**：系统时钟被回拨时，增量读取会丢弃全部游标状态并退化为一次全量重扫。
-- **清理不阻止 kimi-code 运行**：磁盘上没有可靠信号能判断一个会话是否正被打开着（`state.json` 没有 busy 字段、会话目录里没有锁文件），只能靠 30 分钟活跃保护缩小概率。检测到 Kimi Code 桌面端在运行时，预览里会给一行警告但不禁用「确定」；同时**跳过工作区注销**（不写 `workspaces.json`、不删空 bucket / 空账本），退出 desktop 后再次清理即可。终端里的 CLI 检测不到。
+- **清理不阻止 kimi-code 运行**：磁盘上没有可靠信号能判断一个会话是否正被打开着（`state.json` 没有 busy 字段、会话目录里没有锁文件），只能靠 30 分钟活跃保护缩小概率。检测到 Kimi Code 桌面端在运行时，预览里会给一行警告但不禁用「确定」；同时**跳过工作区注销与附件回收**（不写 `workspaces.json` / `file/index.json`、不删空 bucket / 空账本、不删 blob），退出 desktop 后再次清理即可。终端里的 CLI 检测不到。
 - **空工作区消失不会立即反映到 desktop UI**：renderer 只在启动加载与 session resync 时重新拉工作区列表，通常需要重启 Kimi Code 才能看到。
 
 ## 架构

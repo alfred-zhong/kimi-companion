@@ -193,11 +193,11 @@ _Avoid_: 保留数、数量上限、保留份数
 _Avoid_: 保留天数、保留期、过期天数、Retained Window
 
 **Cleanup Plan**:
-一次扫描的完整判定结果：每个 Chat Session 的保留 / 删除结论与原因、将注销的 Empty Workspace、待清理的 Empty Bucket、孤儿产物清单、可回收体积，以及 Workspace Registry 的读取问题；纯数据，不产生任何副作用。
+一次扫描的完整判定结果：每个 Chat Session 的保留 / 删除结论与原因、将注销的 Empty Workspace、待清理的 Empty Bucket、孤儿产物清单、将回收的 Orphaned Attachment、可回收体积，以及 Workspace Registry / Attachment Index 的读取问题；纯数据，不产生任何副作用。
 _Avoid_: 清理列表、dry-run 结果、删除清单
 
 **Cleanup Preview**:
-把 Cleanup Plan 呈现给用户并等待确认的弹窗，分别列出将被删除的 Chat Session 与将被注销的 Empty Workspace；用户取消则什么都不做。删除与注销**只能**从这里发生。
+把 Cleanup Plan 呈现给用户并等待确认的弹窗，分别列出将被删除的 Chat Session、将被注销的 Empty Workspace 与将被回收的 Orphaned Attachment；用户取消则什么都不做。删除与注销**只能**从这里发生。
 _Avoid_: 确认框、提示、预览页
 
 **Protected Chat Session**:
@@ -207,3 +207,23 @@ _Avoid_: 跳过项、白名单、豁免项
 **Orphan Event Journal**:
 `server/events/` 下没有对应 Chat Session 的事件流文件；`__global__.jsonl` 是全局流，永远不属于此类，也永远不被清理。
 _Avoid_: 垃圾文件、残留事件、孤立日志
+
+**Attachment**:
+用户在聊天里粘贴或拖入的文件（截图、图片等）。Chat Session 只保存它的 id 引用，字节独立存放；删掉字节后，即使消息还在也打不开。
+_Avoid_: 缓存文件、临时文件、上传物
+
+**Attachment Store**:
+本机保存全部 Attachment 字节的全局仓库（`files/` 下的 `f_<id>` blob）。它不随 Chat Session 删除而自动收缩，只能由清理显式回收。
+_Avoid_: 附件目录、缓存目录、上传目录
+
+**Attachment Index**:
+登记每个 Attachment 的原始文件名、类型、体积与创建时间的全局索引（`file/index.json`）。清理时只摘掉被回收的条目，属于受控写入对象。
+_Avoid_: 附件清单、元数据库、文件表
+
+**Orphaned Attachment**:
+没有任何现存 Chat Session 引用的 Attachment（只被本次待删会话引用的也算）。引用关系以扫描现存会话文本为判据，并叠加 30 分钟创建保护；只有 Orphaned Attachment 允许被清理。
+_Avoid_: 无用附件、过期附件、垃圾图片
+
+**Attachment Reference**:
+Chat Session 内出现的 `f_<id>` 字符串（`wire.jsonl`、`media/meta`、任务输出等），或以 `f_<id>` 命名的会话内媒体文件。任何一处出现即视为该 Attachment 仍有主。
+_Avoid_: 使用记录、引用计数

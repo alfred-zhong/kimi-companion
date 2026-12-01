@@ -311,7 +311,7 @@ public enum StatusBarPresenter {
     ///   余额 ¥49.59 [⚠]
     /// ──────
     /// 今日 · 请求 … · ↑… · ↓… · ⚡… · 🎯…%
-    /// 近 5h · 请求 … · …
+    /// 近10次 · … tok/s · 首字 …s
     /// ──────
     /// 菜单栏显示 ▸ (自动 / DeepSeek / OpenCode Go / Kimi，选中打 ✓，顺序固定)
     /// ──────
@@ -406,19 +406,40 @@ public enum StatusBarPresenter {
         return items
     }
 
-    /// 合并用量块：今日 + 近 5h，不区分 provider / model。每行是「请求次数 + 四项 token」。
-    /// 快照缺失时退化为错误行；两者都没有则不占位（调用方不追加分隔线）。
+    /// 合并用量块：今日 token / 请求 + 最近 10 次性能，不区分 provider / model。
+    /// 性能行只在有可用样本时出现；快照缺失时退化为错误行。
     private static func usageItems(_ inputs: Inputs) -> [MenuItemSpec] {
         if let daily = inputs.daily {
-            return [
-                MenuItemSpec(title: dailyLine(prefix: "今日", stats: daily.today), enabled: false),
-                MenuItemSpec(title: dailyLine(prefix: "近 5h", stats: daily.last5h), enabled: false),
-            ]
+            var items = [MenuItemSpec(title: dailyLine(prefix: "今日", stats: daily.today), enabled: false)]
+            if let performance = performanceLine(daily.recentPerformance) {
+                items.append(MenuItemSpec(title: performance, enabled: false))
+            }
+            return items
         }
         if let err = inputs.lastDailyError {
             return [MenuItemSpec(title: "用量: \(err)", enabled: false)]
         }
         return []
+    }
+
+    /// `近10次 · 107 tok/s · 首字 4.4s`；不足 10 次写实际数，速度 / 首字缺失时只留可用的那段。
+    private static func performanceLine(_ performance: RecentPerformance) -> String? {
+        guard !performance.isEmpty else { return nil }
+        var parts = ["近\(performance.sampleCount)次"]
+        if let speed = performance.pooledTokensPerSecond {
+            parts.append("\(Int(speed.rounded())) tok/s")
+        }
+        if let firstToken = performance.meanFirstTokenMs {
+            parts.append("首字 \(secondsText(firstToken))")
+        }
+        guard parts.count > 1 else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func secondsText(_ ms: Double) -> String {
+        let seconds = ms / 1000
+        if seconds < 10 { return String(format: "%.1fs", seconds) }
+        return String(format: "%.0fs", seconds)
     }
 
     /// 余额 / 配额的数值行。

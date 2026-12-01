@@ -59,3 +59,7 @@ token 用量只保留**一份**合并的数字，不再按 provider / model 区�
 - 因此 `WireLineParser` 只认两种行：`usage.record`（token 四项、`requestCount = 0`）与 `step.begin`（`requestCount = 1`、token 全 0）。`llm.request` **不再计入**——CLI 也同时写 `step.begin`，两个都数必然双计。同一行族的 `content.part` / `tool.call` / `step.end` 一律不计（`content.part` 正文里出现 `step.begin` 字样也不能误计）。
 - 口径从「尝试」收窄为「发起」：被打断（`turn.cancel` / `prompt.aborted`）的尝试仍计入，但同一 step 内的重试（`turn.step.retrying`）不新开 `step.begin`，这部分不再单独计数。代价可忽略（全量实测只有一个旧文件 394 条 `llm.request` vs 391 条 `step.begin`），换来的是跨客户端不再归零。
 - 保留窗口、mtime 剪枝、去重键、桶边界、跨零点偏差与「不为配对引入逻辑」全部沿用上面那条；`step.begin.time` 与 `usage.record.time` 同样是「发起 / 返回」两个时刻。
+
+### 用量块收窄为今日 + 最近 10 次性能（2026-12-01）
+
+菜单不再展示「近 5h」：12 小时桶与 `last5h` 删除，`DailyUsageSnapshot` 只留 `today` 与 `recentPerformance`。后者来自 `step.end` 的最近 10 次成功调用（输出速度 / 首字延迟），不并入 `TokenStats`，仍不按 provider / model 区分。决策见 [0014](0014-today-usage-and-recent-performance.md)。

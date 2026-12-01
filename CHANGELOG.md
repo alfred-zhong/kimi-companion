@@ -9,11 +9,11 @@
 - 新增第三个 Provider `Kimi`（Moonshot 开放平台余额）：`Authorization: Bearer <api_key>`，10s 超时；展示 `data.available_balance`（= 现金 + 代金券）的单行 `余额 ¥49.59`，`available_balance ≤ 0` 时该行追加 ` ⚠`。有两处刻意的例外（决策见 `docs/adr/0008-kimi-balance-scope-and-currency.md`）：**地址与币种写死国内站**（`base_url` 一律不读；响应里没有 currency 字段，币种恒为 CNY，用国际站 key 会得到 `鉴权失败 (401)` 而不是静默的错值），**凭据取自 kimi-code 内置工具服务段** `[services.moonshot_search]`（缺失时回退 `[services.moonshot_fetch]`）的内联 `api_key`，不需要也不读 `[providers.Kimi]` 段。`code != 0` / `status != true` / `data` 缺失 / `available_balance`、`voucher_balance`、`cash_balance` 任一不可解析一律判 `响应解析失败`，不展示凭空的 `¥0.00`；凭据段缺失 / `api_key` 为空 / 只用 `api_key_env` 各给一条中文说明，状态栏短标签统一 `⚠︎凭据`。
 - 凭据只读 `~/.kimi-code/config.toml` 的 `[providers.<段名>].api_key`，本 app 不新增凭据存储、不读 Keychain、不解析 `api_key_env`（决策见 `docs/adr/0002-credentials-from-config-toml.md`）。唯一例外是 `Kimi`（见上条），它读 `[services.moonshot_search]` / `[services.moonshot_fetch]` 的内联 `api_key`。
 - 下拉菜单按 Provider 分区（每个 section 永远都在；菜单栏显示的那个置顶，其余按 DeepSeek → OpenCode Go → Kimi 相对顺序）：DeepSeek / Kimi 段为余额行；OpenCode Go 段为三窗口进度条行（各自重置倒计时）。每个 section 里都**不再**带该 Provider 的用量行。
-- 用量只有**一份合并**的，位于全部 Provider section 之后、「菜单栏显示」之前：`今日 · ↑输入 · ↓输出 · ⚡缓存读取 · 🎯hit%` 与 `近 5h · …`；不按 Provider / model 区分，任何 `model` 前缀的记录（含不匹配任何 Provider 的）都计入同一份合计（决策见 `docs/adr/0006-combined-usage.md`）。
+- 用量只有**一份合并**的，位于全部 Provider section 之后、「菜单栏显示」之前：`今日 · 请求 · ↑输入 · ↓输出 · ⚡缓存读取 · 🎯hit%` 与 `近N次 · 输出速度 · 首字延迟`；不按 Provider / model 区分，任何 `model` 前缀的记录（含不匹配任何 Provider 的）都计入同一份合计（决策见 `docs/adr/0006-combined-usage.md` / `0014-today-usage-and-recent-performance.md`）。
 - 「菜单栏显示 ▸」子菜单切换菜单栏展示的 Provider，选择持久化到 UserDefaults；首次运行由 `default_model` 前缀推导一次初值，此后用户选择优先，采集失败不自动切换（决策见 `docs/adr/0005-menubar-provider-is-explicit.md`）。
 - 「菜单栏显示 ▸」新增第一项「自动」：每个刷新周期按 `config.toml` 的 `default_model` 解析并展示对应 Provider，在 kimi-code 里换默认模型后菜单栏自动跟着换；解析不出（未设置 / 指向不支持的 Provider，含 first-party `managed:kimi-code`）时显示 `⚠︎模型`，菜单里给出未匹配的前缀，不做兜底；选任一 Provider 即退出自动（决策见 `docs/adr/0013-auto-menubar-provider.md`）。
-- 用量来源：`~/.kimi-code/sessions/<workspace>/<session>/agents/<agent>/wire.jsonl` 的 `usage.record` 行；只读 `time` 与 `usage` 四个计数，**不读 `model`**（全部记录合并统计）；12 个滑动小时桶 + 今日合并聚合，去重键为 `(相对路径, 行偏移)`。
-- wire 日志增量读取：进程内 Read Cursor（偏移 / 大小 / mtime / 文件身份 / 未成行尾部字节）+ mtime 预筛，每次只读追加字节，不落盘；保留窗口为 `min(当日零点, now − 12h)`（决策见 `docs/adr/0004-wire-log-read-cursor.md`）。
+- 用量来源：`~/.kimi-code/sessions/<workspace>/<session>/agents/<agent>/wire.jsonl` 的 `usage.record`（token）、`step.begin`（请求次数）与 `step.end`（性能观测）；只读 `time` 与各自的事实字段，**不读 `model`**（全部记录合并统计）；`step.end` 的 usage 不并入 token 合计；今日合并聚合，去重键为 `(相对路径, 行偏移)`。
+- wire 日志增量读取：进程内 Read Cursor（偏移 / 大小 / mtime / 文件身份 / 未成行尾部字节）+ mtime 预筛，每次只读追加字节，不落盘；保留窗口为**本机时区当日零点**（决策见 `docs/adr/0004-wire-log-read-cursor.md`）。
 - 移植「阻止系统休眠」守护：基于 IOPMAssertion 同时阻止系统与显示器空闲睡眠，30 / 60 / 120 分钟三档可重复覆盖启动，到期或取消自动释放，进程退出静默释放；守护期间菜单栏变咖啡色胶囊并在余额右侧追加 ` ☕`，倒计时只在菜单打开期间按秒走动，到期释放由一次性定时器触发而非轮询。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 的段缺失、`api_key` 为空、使用 `api_key_env` 或远端失败时显示 `⚠︎配置` / `⚠︎凭据`，下拉菜单给出可照抄去改配置的中文说明；抓取失败但存在旧值时保留旧值并标注「旧值」。
 - SwiftUI 偏好面板：刷新间隔三档（30 / 60 / 120 秒，默认 60 秒），存量非法值自动回退默认档并写回自愈。
@@ -22,8 +22,9 @@
 - 自检入口：`swift run kimi-companion --self-check`，覆盖格式化 / 响应解码 / 用量合并口径 / 增量读取契约 / tick 状态机 / 菜单与状态栏渲染 / 守护路径 / 清理策略与产物修剪。
 - 菜单新增 `清理 session 文件…`（`立即刷新` 之后、独立成组、无快捷键）：点击后先在后台扫描 `~/.kimi-code`，弹出预览（相当于脚本的 `--dry-run`，分别列出将被删除的 session 与将被注销的空工作区），用户点「确定」才真删 / 真注销，点「取消」什么都不做；删完再弹结果，并触发一次完整刷新。这是 app 唯一的破坏性能力（决策见 `docs/adr/0007-session-cleanup-in-app.md`、`docs/adr/0009-empty-workspace-cleanup.md`）。
 - 清理策略两道参数 + 一道常量：**工作区保留数**（默认 3，范围 0…20，`0` = 不保留名额）与**保留天数**（默认 7，范围 0…365，`0` 表示不限），另加写死的 30 分钟活跃保护。判定是合取——只有「不在保留名额内」「距最后更新 ≥ 30 分钟」「已满保留天数」三条同时成立才删；Keep Count 调到 0 只取消第一道门槛，另外两道仍生效。
-- 一次清理清完全部产物：session 目录、孤儿事件流（`server/events/session_*.jsonl` 中不对应任何现存 session 的，删完目录后重新枚举）、`session_index.jsonl` 里指向已消失目录的行、`file-history/<桶>` 里目录已不存在的账本条目，以及**空工作区**。逐项 best-effort，失败数与失败路径在完成弹窗里上报；`__global__.jsonl` 永不删，`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。
+- 一次清理清完全部产物：session 目录、孤儿事件流（`server/events/session_*.jsonl` 中不对应任何现存 session 的，删完目录后重新枚举）、`session_index.jsonl` 里指向已消失目录的行、`file-history/<桶>` 里目录已不存在的账本条目、**空工作区**，以及**无主附件**。逐项 best-effort，失败数与失败路径在完成弹窗里上报；`__global__.jsonl` 永不删，`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。
 - 新增空工作区清理（决策见 `docs/adr/0009-empty-workspace-cleanup.md`）：本次删除后一个注册工作区在所有 alias bucket 里都没有 session 目录时，从 `~/.kimi-code/workspaces.json` 注销——移除同 root 的全部 alias 条目、把相关 id 写进 `deleted_workspace_ids` 防止 desktop 启动时从 index 补录，并删除空 bucket 与空 `file-history` 账本。`root` 目录本身不删，重新打开文件夹可恢复注册。预览单独列节、与 session 删除共用一次确认；执行前重新读取并只注销「此刻仍为空」的工作区；写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`，原子替换，保留未知字段；文件缺失 / 损坏时跳过工作区移除，绝不重建。检测到 Kimi Code 桌面端在运行时，只删 session、跳过全部工作区级动作，预览与结果都说明「退出后再次清理」。desktop 的工作区列表通常要重启 / resync 后才刷新。
+- 清理同时回收**无主附件**（决策见 `docs/adr/0015-attachment-cleanup.md`）：`~/.kimi-code/files/` 里没有任何现存会话引用、且创建已满 30 分钟的附件（聊天里粘贴 / 拖入的截图与图片）会被删除，并从 `file/index.json` 摘掉对应条目。判据是扫现存会话的 `wire.jsonl` / `media/meta` / `tasks` 输出等文本，出现 `f_<id>` 才算有主；只被本次删除的会话引用的也算无主。预览单独列节「附件」（原名 + 体积），与 session 删除共用一次确认；先改索引再删 blob，索引写失败就整轮放弃，写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`、保留未知字段；索引缺失 / 损坏或会话引用读不全时整轮跳过并报原因。检测到 Kimi Code 桌面端在运行时，附件阶段与工作区注销一起跳过。
 - 清理预览在无可删项时不只说「无需清理」，而是给出可诊断的说明（当前策略 / 现存个数 / 总体积 / 最老年龄）；没有 session 但有可移除的空工作区时，预览仍然可确认。`sessions` 根目录不存在时也明确说明。检测到 Kimi Code 桌面端在运行会在预览里加一行警告，但不禁用「确定」。
 - 偏好面板新增「工作区保留数」「保留天数」两项 `Stepper`，越界值夹回合法范围后写回 UserDefaults；`保留天数 = 0` 展示为「不限」，`工作区保留数 = 0` 展示为「不保留」。
 - 菜单的 `今日` / `近 5h` 两行新增**模型请求次数**：读 `wire.jsonl` 的 `llm.request` 行（与 `usage.record` 同一条流水线、同一套窗口边界），合并口径、不按 Provider / model 区分，行首形如 `今日 · 请求 137 · ↑18.9K · ↓187 · ⚡145.0K · 🎯88%`。口径是**实际发起的调用**——含重试与被中断的尝试，也含 `kind=compaction` 的上下文压缩调用，因此它大于「拿到 usage 的调用数」（本机全量实测 3133 : 3103）。`TokenStats` 相应扩为「窗口用量聚合」（token + 请求次数），请求次数不参与缓存命中率等任何 token 派生量（决策见 `docs/adr/0006-combined-usage.md` 的 Amendments）。
@@ -31,6 +32,8 @@
 
 ### 变更
 
+- 用量块只保留「今日」，移除「近 5h」；wire 日志的保留窗口相应收窄为当日零点。
+- 今日用量下方新增「最近 10 次」性能行：合并输出速度（tok/s）与首字延迟；样本不足 10 次时写实际次数，没有可用样本时整行隐藏。
 - 下拉菜单里菜单栏显示的那个 Provider 的 section 现在**置顶**，其余两个保持 `DeepSeek → OpenCode Go → Kimi` 的相对顺序；「菜单栏显示 ▸」子菜单仍按固定顺序排列并保留 ✓（避免点完一次条目跳位）。用量块位置不变，仍在全部 section 之后（决策见 `docs/adr/0012-selected-provider-first-in-menu.md`）。
 - 恢复 `OpenCode Go`：`.opencodeGo` 加回 `ProviderID.supported`（顺序 `DeepSeek → OpenCode Go → Kimi`），三窗口额度行（5h 滚动 / 7d / 月度）与各自的 `xxx 后重置` 倒计时回到菜单，`default_model` 的 `OpenCode Go/` 前缀重新参与菜单栏初值推导；存量 `selectedProvider = "opencode-go"` 原样保留，不再被当作脏值写回。实现、解码器、logo、进度条与自检断言一直保留，启停仍是一行（决策见 `docs/adr/0010-disable-opencode-go.md` 的 Amendments）。
 - 用量行的排版变了：请求次数插在最前面（`今日 · 请求N · ↑… · ↓… · ⚡… · 🎯…%`），四项 token 的相对顺序不变。
@@ -42,6 +45,7 @@
 - 工作区保留数的合法范围从 `1…20` 放宽到 `0…20`，`RetentionPolicy` 的下限从 `1` 改为 `0`；`0` 不再保留最新 1 个，但 30 分钟活跃保护与保留天数仍然生效。
 - 偏好窗口从 360×96 放大到 420×210，容纳清理策略两项参数与更长的说明文字。
 - 能耗优化：主刷新 `Timer` 增加 10% `tolerance`（30s 档 3s / 60s 档 6s / 120s 档 12s），允许系统把这次唤醒与其他后台活动合并（timer coalescing / App Nap），余额展示对几秒抖动无感知；同一次 tick 连续写入的多个 `@Published`（余额 / `configMissing` / 日用量 / 日用量错误）合并到同一 run loop 轮次的一次渲染，状态栏 title / chrome / logo 与峰谷 boundary `Timer` 都改成「值未变则不重设」，避免每分钟多次无谓的布局与 WindowServer 更新。
+- 进一步降低能耗：会话日志的目录发现改为目录项缓存（目录 mtime 未变就不重新列目录，只 stat 该目录下已知的 `wire.jsonl`；每 30 次调用强制全量重列一次兜底），本机实测每 tick **176 ms → 35 ms**，整机稳态 CPU **0.55 s/分钟 → 0.22 s/分钟**；三个 Provider 的余额 / 配额请求从串行改为并发；刷新 `Timer` 的抖动容忍从 10% 放宽到 50%（60s 档实际 60–90s 触发）；余额 / 用量值未变时不再触发状态发布；HTTP 会话改为不落盘的 ephemeral 配置，`~/Library/Caches/<bundle-id>/` 不再有新写入（已存在的旧 `Cache.db` 保持不动）。决策见 `docs/adr/0004-wire-log-read-cursor.md` 的 Amendments。
 
 ### Bug 修复
 

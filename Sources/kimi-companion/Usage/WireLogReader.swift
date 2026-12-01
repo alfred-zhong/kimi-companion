@@ -4,10 +4,15 @@ import Foundation
 ///
 /// **契约**：`events(now:)` 返回「保留窗口内的 usage 事件集合」，等价于
 /// 「按当前文件系统状态完整重扫一遍得到的同一集合」。
-/// 保留窗口 = `tsMs >= min(当日零点, now − 12h)`，与 mtime 剪枝边界同值。
+/// 保留窗口 = `tsMs >= 本机时区当日零点`，与 mtime 剪枝边界同值。
 ///
 /// **实现**：进程内持有每个文件的 Read Cursor（已消费偏移 + 指纹 + 未成行的尾部字节），
 /// 每次调用只读取自上次以来被追加的字节；窗口内事件与去重键随 `now` 前进淘汰。不落盘。
+///
+/// 目录发现有**目录项缓存**（ADR-0004 Amendment）：每个目录记住上次列目录时的 mtime，
+/// mtime 未变就不重新 `contentsOfDirectory`，只 stat 该目录下已知的 `wire.jsonl`。
+/// 新增 / 删除目录项必然更新父目录 mtime，因此发现能力等价于全量 walk；
+/// 另每 `fullWalkEvery` 次调用强制重新列一次，兜住文件系统 mtime 漏报的边角情况。
 ///
 /// **为什么必须遍历全部 `agents/*/wire.jsonl`**：每个 agent 的文件完全独立、跨文件零重复
 /// （实测 600 条记录 600 个不同签名，0 条出现在多个文件里）。只读 `main` 会严重漏计
@@ -30,6 +35,12 @@ public final class WireLogReader: @unchecked Sendable {
     private var seenKeys: Set<String> = []
     /// 上一次的窗口边界；用于识别时钟回拨。
     private var lastBoundaryMs: Int64?
+    /// 目录项缓存：相对路径 → 该目录上次列目录时的 mtime 与结构。
+    private var dirCache: [String: CachedDir] = [:]
+    /// 距上一次强制重新列目录的调用次数。
+    private var ticksSinceFullWalk = 0
+    /// 强制重新列目录的周期（调用次数）：60s 档下约每 30 分钟一次全量 walk。
+    private static let fullWalkEvery = 30
 
     public init(sessionsRoot: String, parser: WireLineParser = WireLineParser()) {
         self.sessionsRoot = sessionsRoot
@@ -45,10 +56,9 @@ public final class WireLogReader: @unchecked Sendable {
         return Int64(startOfDay.timeIntervalSince1970 * 1000)
     }
 
-    /// 保留窗口下界（ms）= `min(当日零点, now − 12h)`；同时是 mtime 剪枝边界。
+    /// 保留窗口下界（ms）= 本机时区当日零点；同时是 mtime 剪枝边界。
     public func boundaryMs(now: Date) -> Int64 {
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        return min(todayStartMs(now: now), nowMs - Int64(HOUR_BUCKET_COUNT) * HOUR_MS)
+        todayStartMs(now: now)
     }
 
     /// 推进所有游标，返回保留窗口内的事件。返回顺序未定义。
@@ -69,8 +79,26 @@ public final class WireLogReader: @unchecked Sendable {
         }
         lastBoundaryMs = boundary
 
+        ticksSinceFullWalk += 1
+        let forceRelist = ticksSinceFullWalk >= Self.fullWalkEvery
+        if forceRelist { ticksSinceFullWalk = 0 }
+
         var touched: Set<String> = []
-        collect(dir: sessionsRoot, relPath: "", boundaryMs: boundary, touched: &touched)
+        var visitedDirs: Set<String> = []
+        collect(
+            dir: sessionsRoot,
+            relPath: "",
+            boundaryMs: boundary,
+            forceRelist: forceRelist,
+            touched: &touched,
+            visitedDirs: &visitedDirs
+        )
+
+        // 本轮没走到的目录（已删除 / 被替换）：目录项缓存一并作废。
+        if dirCache.count != visitedDirs.count
+            || dirCache.contains(where: { !visitedDirs.contains($0.key) }) {
+            dirCache = dirCache.filter { visitedDirs.contains($0.key) }
+        }
 
         // walk 没见到的文件：已删除，或 mtime 已滑出剪枝边界（后者的事件必然也已滑出窗口）。
         let stale = cursors.keys.filter { !touched.contains($0) }
@@ -99,24 +127,100 @@ public final class WireLogReader: @unchecked Sendable {
         .isDirectoryKey, .contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey,
     ]
 
-    private func collect(dir: String, relPath: String, boundaryMs: Int64, touched: inout Set<String>) {
+    /// 缓存命中时只需 stat 文件本身（目录结构已缓存）。
+    private static let fileKeys: Set<URLResourceKey> = [
+        .contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey,
+    ]
+
+    /// 目录项缓存的条目：列出该目录时它的 mtime，以及当时的直接子项分类。
+    private struct CachedDir {
+        var mtime: Date
+        var childDirs: [String]
+        var wireFiles: [String]
+    }
+
+    private func collect(
+        dir: String,
+        relPath: String,
+        boundaryMs: Int64,
+        forceRelist: Bool,
+        touched: inout Set<String>,
+        visitedDirs: inout Set<String>
+    ) {
+        visitedDirs.insert(relPath)
+        let dirURL = URL(fileURLWithPath: dir)
+        let dirMtime = try? dirURL.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate
+
+        // 命中缓存：目录结构未变，只 stat 已知的 wire 文件，再递归已缓存的子目录。
+        if !forceRelist,
+           let cached = dirCache[relPath],
+           let dirMtime,
+           cached.mtime == dirMtime {
+            for name in cached.wireFiles {
+                guard let values = try? URL(fileURLWithPath: dir + "/" + name)
+                    .resourceValues(forKeys: Self.fileKeys) else { continue }
+                let childRel = relPath.isEmpty ? name : "\(relPath)/\(name)"
+                let mtimeMs = Int64((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                // mtime 剪枝：早于边界的文件，其全部记录按时间序也必然在窗口之外。
+                guard mtimeMs >= boundaryMs else { continue }
+                touched.insert(childRel)
+                processFile(
+                    path: dir + "/" + name,
+                    relPath: childRel,
+                    size: UInt64(max(values.fileSize ?? 0, 0)),
+                    mtimeMs: mtimeMs,
+                    identity: values.fileResourceIdentifier as? NSObject,
+                    boundaryMs: boundaryMs
+                )
+            }
+            for name in cached.childDirs {
+                let childRel = relPath.isEmpty ? name : "\(relPath)/\(name)"
+                collect(
+                    dir: dir + "/" + name,
+                    relPath: childRel,
+                    boundaryMs: boundaryMs,
+                    forceRelist: forceRelist,
+                    touched: &touched,
+                    visitedDirs: &visitedDirs
+                )
+            }
+            return
+        }
+
+        // 首次 / 目录 mtime 变化 / 定期强制：重新列目录。
         let fm = FileManager.default
         // 一次性预取本 tick 需要的全部属性，下面每次 resourceValues 都是缓存命中（不再走 syscall）。
         guard let entries = try? fm.contentsOfDirectory(
-            at: URL(fileURLWithPath: dir),
+            at: dirURL,
             includingPropertiesForKeys: Array(Self.scanKeys),
             options: [.skipsHiddenFiles]
-        ) else { return }
+        ) else {
+            dirCache.removeValue(forKey: relPath)
+            return
+        }
 
+        var childDirs: [String] = []
+        var wireFiles: [String] = []
         for entry in entries {
             let name = entry.lastPathComponent
-            let childRel = relPath.isEmpty ? name : "\(relPath)/\(name)"
             guard let values = try? entry.resourceValues(forKeys: Self.scanKeys) else { continue }
             if values.isDirectory == true {
-                collect(dir: entry.path, relPath: childRel, boundaryMs: boundaryMs, touched: &touched)
+                childDirs.append(name)
+                let childRel = relPath.isEmpty ? name : "\(relPath)/\(name)"
+                collect(
+                    dir: entry.path,
+                    relPath: childRel,
+                    boundaryMs: boundaryMs,
+                    forceRelist: forceRelist,
+                    touched: &touched,
+                    visitedDirs: &visitedDirs
+                )
                 continue
             }
             guard name == "wire.jsonl" else { continue }
+            wireFiles.append(name)
+            let childRel = relPath.isEmpty ? name : "\(relPath)/\(name)"
             let mtimeMs = Int64((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
             // mtime 剪枝：早于边界的文件，其全部记录按时间序也必然在窗口之外，整file跳过。
             guard mtimeMs >= boundaryMs else { continue }
@@ -130,6 +234,12 @@ public final class WireLogReader: @unchecked Sendable {
                 boundaryMs: boundaryMs
             )
         }
+        // 结构在本次列举之后可能又变过：那时 mtime 也会变，下一次调用自然重列。
+        dirCache[relPath] = CachedDir(
+            mtime: dirMtime ?? .distantPast,
+            childDirs: childDirs,
+            wireFiles: wireFiles
+        )
     }
 
     private func processFile(
@@ -260,5 +370,7 @@ public final class WireLogReader: @unchecked Sendable {
         retainedHead = 0
         seenKeys.removeAll()
         lastBoundaryMs = nil
+        dirCache.removeAll()
+        ticksSinceFullWalk = 0
     }
 }
