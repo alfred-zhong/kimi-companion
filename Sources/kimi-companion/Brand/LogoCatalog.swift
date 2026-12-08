@@ -20,6 +20,9 @@ public enum LogoCatalog {
         switch id {
         case .deepseek: return "provider_deepseek"
         case .opencodeGo: return "provider_opencode_go"
+        // 由 `Tools/make-provider-logo.swift` 从官方 favicon 提取白色绳结（丢底色）生成；
+        // 直接拷官方 PNG 会渲染成实心方块（template 只看 alpha，ADR-0019）。
+        case .commandCode: return "provider_commandcode"
         case .kimi: return "provider_kimi"
         case .unknown: return nil
         }

@@ -6,6 +6,8 @@
 
 已采纳（Accepted）。取代 [0007](0007-session-cleanup-in-app.md) 中「绝不触碰 `workspaces.json`」与「Keep Count 下限 1」两条决策；0007 的其余部分继续有效。
 
+注册表文件与墓碑字段已由 [0016](0016-empty-workspace-cleanup-projects-json.md) 取代（`projects.json` / `deleted_project_ids`）；写盘纪律中「写前备份 `*.bak-<yyyyMMddHHmmss>`」已被 [0017](0017-no-cleanup-backups.md) 取代。本篇关于空工作区定义、注销纪律与 desktop 运行中跳过的决策继续有效。
+
 ## Context
 
 - 用户要求把「工作区保留数」调到 `0`，表示清理时这个工作区不需要保留任何 session。
@@ -29,7 +31,7 @@
 - **删除不存在的目录不算空工作区**：`root` 目录不存在也算空（用户明确要求清掉）；但预览会标注「目录已不存在」。
 - **同一个 Cleanup Preview + 一次确认**：预览里单独列一节「空工作区」，只有用户点「确定」才执行；没有 session 可删但存在空工作区时，预览**仍然可确认**。
 - **执行前重新读取、重新校验**：apply 不用扫描时的整份快照覆盖磁盘；只注销「此刻仍注册、且此刻仍为空」的工作区。预览到确认之间新建了 session 的工作区跳过，并在结果里计数。
-- **写文件纪律**：只有真的有改动才写；写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`（同一秒重复清理追加 `-2`、`-3`…）；先写 `.tmp` 再原子替换；保留顶层未知字段与每个条目内的未知字段。
+- **写文件纪律**：只有真的有改动才写；写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`（同一秒重复清理追加 `-2`、`-3`…）；先写 `.tmp` 再原子替换；保留顶层未知字段与每个条目内的未知字段。**（备份部分已被 0017 取代：不再生成 `.bak`。）**
 - **Kimi Code desktop 运行时跳过全部工作区级动作**：session 照删、索引与账本照常修剪，但不写 `workspaces.json`、不删空 bucket、不删空账本；预览与结果都明确说明「退出后再次清理即可」。
 - **注册表缺失 / 损坏 / 不可写**：跳过工作区移除并在结果里给出原因；session 删除与索引修剪照常。**绝不重建或覆盖**损坏文件。
 - **空 bucket / 空账本**：只处理「有身份」的 bucket——本次注销工作区的 alias id，以及 `deleted_workspace_ids` 里仍留在磁盘上的空 bucket；未知孤儿目录不碰。bucket 里只剩隐藏文件（如 `.DS_Store`）也算空；`file-history/<bucket>` 仅在能解析且 `sessions` 为空时删除，解析失败一律不动。
@@ -38,7 +40,7 @@
 
 ## Consequences
 
-- **`workspaces.json` 不再是绝对的「绝不触碰」清单成员**：它是 cleanup 的受控写入对象，规则见上。任何新的写入点都必须复用同一套备份 / 原子写 / 复审纪律。
+- **`workspaces.json` 不再是绝对的「绝不触碰」清单成员**：它是 cleanup 的受控写入对象，规则见上。任何新的写入点都必须复用同一套原子写 / 复审纪律（原「备份」要求已被 0017 取消）。
 - **UI 不会立即消失**：desktop 的 renderer 只在启动加载或 session resync 时重新拉工作区列表。清理后可能需要重启 Kimi Code 才能看到空工作区从侧边栏消失；这一点必须在预览/结果文案里说清，否则用户会以为没生效。
 - **desktop 运行中功能减半**：为了不和 desktop 的整文件重写竞争，运行中只清 session，不注销工作区。用户需要退出 desktop 后再清理一次。
 - **注销可逆**：重新打开该文件夹会重新注册（tombstone 被 `createOrTouch` 清除），但 `last_opened_at` / `created_at` 会重置。

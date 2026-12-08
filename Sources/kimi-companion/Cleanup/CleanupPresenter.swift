@@ -258,7 +258,7 @@ public enum CleanupPresenter {
         if outcome.workspaceActionsSkipped { info += "\n" + workspaceSkipWarning() }
         if outcome.attachmentActionsSkipped { info += "\n" + attachmentSkipWarning() }
         if outcome.removedWorkspaceCount > 0 {
-            info += "\n工作区列表可能需要重启 Kimi Code 后才会刷新。"
+            info += "\n侧边栏通常会随 projects.json 自动刷新；若仍未消失，重启 Kimi Code 即可。"
         }
         if let issue = outcome.workspaceCatalogIssue { info += "\n工作区注册表未改动：\(issue)" }
         if let issue = outcome.attachmentIssue { info += "\n附件索引未改动：\(issue)" }

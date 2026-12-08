@@ -24,6 +24,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
     private let cleanup: SessionCleanup
     /// 每次清理前现取一次策略（偏好面板随时可改，不在 init 时快照）。
     private let currentPolicy: () -> RetentionPolicy
+    /// 「更换 OpenCode Go session 标识」：闭包内做文件 IO，在后台任务里执行（ADR-0018）。
+    private let onRotateOpenCodeSession: @Sendable () -> OpenCodeSessionRotationResult
+    /// 菜单项后缀用的「上次更换」时间；从 UserDefaults 现取。
+    private let lastOpenCodeSessionRotation: () -> Date?
+    /// 弹窗期间的 in-flight 标志：重复点击不产生第二个弹窗。
+    private var rotationInFlight = false
     /// 峰谷切换点的精确唤醒（ADR-0011）：到点只重绘标题，不发网络请求。
     private var boundaryTimer: Timer?
     /// 已排程的切换点；同一个切换点不重复建 Timer。
@@ -50,6 +56,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         onSelectAuto: @escaping () -> Void = {},
         cleanup: SessionCleanup,
         currentPolicy: @escaping () -> RetentionPolicy,
+        onRotateOpenCodeSession: @escaping @Sendable () -> OpenCodeSessionRotationResult = { .failed("未配置") },
+        lastOpenCodeSessionRotation: @escaping () -> Date? = { nil },
         countdownTicker: CountdownTicker = TimerCountdownTicker()
     ) {
         self.controller = controller
@@ -60,6 +68,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         self.onSelectAuto = onSelectAuto
         self.cleanup = cleanup
         self.currentPolicy = currentPolicy
+        self.onRotateOpenCodeSession = onRotateOpenCodeSession
+        self.lastOpenCodeSessionRotation = lastOpenCodeSessionRotation
         self.countdownTicker = countdownTicker
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem.button?.title = "···"
@@ -141,7 +151,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
             lastDailyError: state.lastDailyError,
             caffeinateSession: state.caffeinateSession,
             autoEnabled: state.autoEnabled,
-            autoFailure: state.autoFailure
+            autoFailure: state.autoFailure,
+            lastOpenCodeSessionRotation: lastOpenCodeSessionRotation()
         )
     }
 
@@ -350,6 +361,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         case .quit: return #selector(quit)
         case .showSettings: return #selector(showSettings)
         case .cleanupSessions: return #selector(cleanupSessions)
+        case .rotateOpenCodeSession: return #selector(rotateOpenCodeSession)
         case .selectProvider: return #selector(selectProvider(_:))
         case .selectAuto: return #selector(selectAuto)
         case .caffeinateBucket: return #selector(caffeinateBucket(_:))
@@ -374,6 +386,44 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
 
     @objc private func cleanupSessions() {
         MainActor.assumeIsolated { startCleanup() }
+    }
+
+    /// 生成新值 → 写 config.toml → 复制到剪贴板 → 弹窗。IO 放后台，不阻塞主线程。
+    /// `rotationInFlight` 挡住重入：弹窗未关时再点不产生第二个。
+    @objc private func rotateOpenCodeSession() {
+        MainActor.assumeIsolated { startSessionRotation() }
+    }
+
+    @MainActor
+    private func startSessionRotation() {
+        guard !rotationInFlight else { return }
+        rotationInFlight = true
+        let rotate = onRotateOpenCodeSession
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) { rotate() }.value
+            switch result {
+            case .rotated(let old, let new):
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(new, forType: .string)
+                CleanupAlertPresenter.present(CleanupAlertContent(
+                    title: "已更换 OpenCode Go session 标识",
+                    info: "旧值：\(old ?? "（未读到）")\n新值：\(new)\n新值已复制到剪贴板。\n\n若桌面端未生效，请重启 Kimi Code。",
+                    detail: nil,
+                    confirmable: false
+                ))
+            case .failed(let reason):
+                CleanupAlertPresenter.present(CleanupAlertContent(
+                    title: "未更换 OpenCode Go session 标识",
+                    info: reason,
+                    detail: nil,
+                    confirmable: false
+                ))
+            }
+            rotationInFlight = false
+            // 菜单项后缀要显示新的「上次更换」时间。
+            refreshAll()
+        }
     }
 
     /// 扫描 → 预览 → 确认后执行 → 报告 → 完整刷新一次（与「立即刷新」同路径）。

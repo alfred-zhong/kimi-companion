@@ -4,7 +4,8 @@ import Foundation
 
 /// kimi-code 经 `~/.kimi-code/config.toml` 的 `[providers.*]` 配置的第三方模型服务商。
 ///
-/// 当前生效三个：`DeepSeek`（账户余额，CNY）、`OpenCode Go`（三窗口配额，百分比）与
+/// 当前生效四个：`DeepSeek`（账户余额，CNY）、`OpenCode Go`（三窗口配额，百分比）、
+/// `CommandCode`（三窗口配额，只展示百分比，ADR-0019）与
 /// `Kimi`（Moonshot 开放平台可用余额，CNY）。`OpenCode Go` 曾在 2026-11 停用，
 /// 恢复启用见 `docs/adr/0010-disable-opencode-go.md` 的 Amendments。
 /// `Kimi` 与其它两个有两处不同（决策见 `docs/adr/0008-kimi-balance-scope-and-currency.md`）：
@@ -16,6 +17,9 @@ public enum ProviderID: String, CaseIterable, Sendable {
     /// 三窗口配额型（`5h` 滚动 / `7d` / 月度）。ADR-0010 曾把它从 `supported` 摘掉，
     /// 2026-11-18 恢复启用；实现、解码器、logo、断言一直保留，启停都是一行。
     case opencodeGo = "opencode-go"
+    /// 三窗口配额型（`5h` / `7d` / 账期月度），额度是**美元**但只展示已用百分比（ADR-0019）。
+    /// 与 `OpenCode Go` 同形，差别在于窗口上限随所用模型浮动、月度窗需自行推导。
+    case commandCode = "command-code"
     case kimi
     /// 未匹配任何受支持 provider；只用作 `default_model` 前缀推导的失败哨兵与 logo 缺省分支。
     case unknown
@@ -28,6 +32,8 @@ public enum ProviderID: String, CaseIterable, Sendable {
         switch self {
         case .deepseek: return "DeepSeek"
         case .opencodeGo: return "OpenCode Go"
+        // 段名逐字是 `CommandCode`（无空格），`default_model` 前缀也写成 `CommandCode/...`。
+        case .commandCode: return "CommandCode"
         case .kimi: return "Kimi"
         // `.unknown` 不是配置段：查表路径一律遍历 `ProviderID.supported`，走不到这里。
         case .unknown: return rawValue
@@ -37,11 +43,12 @@ public enum ProviderID: String, CaseIterable, Sendable {
     /// 面向用户的展示名（菜单 section header）。与段名同值。
     public var displayName: String { configSectionName }
 
-    /// 下拉菜单里始终展示的 provider：DeepSeek → OpenCode Go → Kimi。
+    /// 下拉菜单里始终展示的 provider：DeepSeek → OpenCode Go → CommandCode → Kimi。
     /// 它的顺序是**其余** section 的相对顺序（菜单栏显示的那个 section 置顶，ADR-0012）。
     /// 抓取循环、「菜单栏显示」子菜单、`default_model` 前缀解析都只读它；
     /// 想临时停用某个 provider，把它从这个列表摘掉即可（实现与断言保留，ADR-0010）。
-    public static let supported: [ProviderID] = [.deepseek, .opencodeGo, .kimi]
+    /// 两个「订阅型配额」相邻，两个「余额型」分居两端。
+    public static let supported: [ProviderID] = [.deepseek, .opencodeGo, .commandCode, .kimi]
 
     /// 由 `usage.record.model` 的 `<Provider>/<model>` 前缀解析 provider。
     /// 段名逐字匹配（含空格），另接受 rawValue 小写形式；未匹配一律 `.unknown`。
@@ -126,9 +133,13 @@ public struct BalanceResult: Equatable, Sendable {
     /// 已用百分比（0-100，服务端原样，展示层不换算）。
     public let usedPercent: Double?
     public let resetRemaining: TimeInterval?
-    /// 额度窗口：`OpenCode Go` 的三窗口（5h / 7d / 月度）；金额型 provider
+    /// 额度窗口：`OpenCode Go` / `CommandCode` 的三窗口（5h / 7d / 月度）；金额型 provider
     /// （DeepSeek / Kimi）为 nil。
     public let quotaWindows: [QuotaWindow]?
+    /// 本应存在、但这次拿不到数据的窗口（标签 + 原因），由展示层渲染在进度条之后。
+    /// 目前只有 `CommandCode` 会用到：月度窗依赖两个端点，任一失败就没有完整数据（ADR-0019）。
+    /// 空数组 / nil = 没有缺失窗口。
+    public let quotaWindowGaps: [QuotaWindowGap]
     /// 「当前是否可用」：DeepSeek 取响应里的 `is_available`；Kimi 取 `available_balance > 0`
     /// （≤ 0 时推理调用会报 `exceeded_current_quota_error`）。nil = 该 provider 不返回此信号。
     public let isAvailable: Bool?
@@ -140,6 +151,7 @@ public struct BalanceResult: Equatable, Sendable {
         usedPercent: Double? = nil,
         resetRemaining: TimeInterval? = nil,
         quotaWindows: [QuotaWindow]? = nil,
+        quotaWindowGaps: [QuotaWindowGap] = [],
         isAvailable: Bool? = nil
     ) {
         self.provider = provider
@@ -148,24 +160,44 @@ public struct BalanceResult: Equatable, Sendable {
         self.usedPercent = usedPercent
         self.resetRemaining = resetRemaining
         self.quotaWindows = quotaWindows
+        self.quotaWindowGaps = quotaWindowGaps
         self.isAvailable = isAvailable
+    }
+}
+
+/// 一个「结构上应该有、这次却没能拿到」的额度窗口。
+///
+/// 存在的意义是让菜单保持「这里有三个窗口」的结构认知：静默少一行会被读成
+/// 「额度已经用完」（ADR-0019）。
+public struct QuotaWindowGap: Equatable, Sendable {
+    /// 窗口标签，与 `QuotaWindow.label` 同一套词（`"月度"`）。
+    public let label: String
+    /// 中文原因，直接作为菜单行的后半段。
+    public let reason: String
+
+    public init(label: String, reason: String) {
+        self.label = label
+        self.reason = reason
     }
 }
 
 // MARK: - Quota Window（OpenCode Go）
 
-/// 一个额度窗口：`OpenCode Go` 的 5h 滚动 / 7d / 月度（订阅周年重置）。
+/// 一个额度窗口：`OpenCode Go` / `CommandCode` 的 5h / 7d / 月度。
 public struct QuotaWindow: Equatable, Sendable {
     /// 窗口标识：`"5h"` | `"7d"` | `"monthly"`。
     public let id: String
     /// 展示标签：`"5h"` | `"7d"` | `"月度"`。
     public let label: String
     public let usedPercent: Double
-    /// 服务端原样状态串（实测只有 `"ok"`）。`!= "ok"` 一律按已限流处理。
+    /// 服务端状态串。`OpenCode Go` 用它表示限流（`!= "ok"`）；`CommandCode` 由 `exceeded` 派生，
+    /// 只产出 `"ok"` / `"exceeded"` 两种。
     public let status: String
-    public let resetsAt: Date
+    /// 重置时刻；nil = 该窗口的重置时间不可得（`CommandCode` 的月度窗依赖另一个端点，
+    /// 那个端点失败时就没有时间，但百分比仍然可信）。nil 时菜单不画倒计时。
+    public let resetsAt: Date?
 
-    public init(id: String, label: String, usedPercent: Double, status: String, resetsAt: Date) {
+    public init(id: String, label: String, usedPercent: Double, status: String, resetsAt: Date?) {
         self.id = id
         self.label = label
         self.usedPercent = usedPercent

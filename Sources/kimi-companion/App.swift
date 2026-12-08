@@ -35,6 +35,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let fallbackProvider = MenuBarSelection.deriveDefault(fromDefaultModel: initialConfig.config?.defaultModel)
         let settings = SettingsStore(fallbackProvider: fallbackProvider)
         self.settingsStore = settings
+        let sessionRotator = OpenCodeSessionRotator()
         state.setSelectedProvider(settings.selectedProvider)
         // 自动模式：只有真读到 config 才解析；读不到就等第一次 tick 落 `?kimi`，避免闪一下 `⚠︎模型`。
         if case .loaded(let cfg) = initialConfig {
@@ -92,6 +93,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     keepCount: settings?.cleanupKeepCount ?? SettingsStore.defaultCleanupKeepCount,
                     retentionDays: settings?.cleanupRetentionDays ?? SettingsStore.defaultCleanupRetentionDays
                 )
+            },
+            onRotateOpenCodeSession: { [weak settings] in
+                switch sessionRotator.rotate() {
+                case .success(let outcome):
+                    // UserDefaults 线程安全；该字段不是 @Published，不需要回主线程。
+                    settings?.lastOpenCodeSessionRotation = Date()
+                    return .rotated(old: outcome.oldValue, new: outcome.newValue)
+                case .failure(let failure):
+                    return .failed(OpenCodeSessionRotator.message(for: failure))
+                }
+            },
+            lastOpenCodeSessionRotation: { [weak settings] in
+                settings?.lastOpenCodeSessionRotation
             }
         )
         settingsCtrl.attachStatusBar(bar)

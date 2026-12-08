@@ -4,7 +4,7 @@ app 新增**唯一一项破坏性能力**：按显式的 Retention Policy 删除
 
 ## Status
 
-已采纳（Accepted）。其中「`workspaces.json` 绝不触碰」与「Keep Count 下限 1」两条已被 [0009](0009-empty-workspace-cleanup.md) 取代；其余决策继续有效。
+已采纳（Accepted）。其中「`workspaces.json` 绝不触碰」与「Keep Count 下限 1」两条已被 [0009](0009-empty-workspace-cleanup.md) 取代，「写盘前备份 `session_index.jsonl.bak-<时间戳>`」已被 [0017](0017-no-cleanup-backups.md) 取代；其余决策继续有效。
 
 ## Context
 
@@ -45,7 +45,7 @@ app 新增**唯一一项破坏性能力**：按显式的 Retention Policy 删除
   2. 删**孤儿事件流**：`server/events/session_*.jsonl` 中不对应任何现存 Chat Session 的（删完目录后重新枚举，覆盖本次删除的与历史遗留的）。**`__global__.jsonl` 永不删**；不匹配 `session_*.jsonl` 的文件永不入选；
   3. 修剪 `session_index.jsonl`：**只移除「有 `sessionDir` 字段且该目录已不存在」的行**；无 `sessionDir` 字段的行（kimi-code 自己写的墓碑行 `{"sessionId":…,"deleted":true}`）与不可解析的行一律原样保留；
   4. 修剪 `file-history/<Bucket>`：摘掉「`<Bucket>/<id>` 目录已不存在」的条目（含历史遗留的僵尸条目）。
-- **写文件的纪律**：一律原子写（先写 `.tmp` 再替换）；**只有真的有改动时才写**；`session_index.jsonl` 写前备份为 `session_index.jsonl.bak-<时间戳>` —— **不用脚本的固定 `.bak` 名**，因为它会被每次运行覆盖，销毁上一份历史备份（用户现存那份 61 行的备份就只剩这一份）。
+- **写文件的纪律**：一律原子写（先写 `.tmp` 再替换）；**只有真的有改动时才写**；`session_index.jsonl` 写前备份为 `session_index.jsonl.bak-<时间戳>` —— **不用脚本的固定 `.bak` 名**，因为它会被每次运行覆盖，销毁上一份历史备份（用户现存那份 61 行的备份就只剩这一份）。**（0017 已取消备份：有改动才写 + 原子替换，不再生成 `.bak`。）**
 - **绝不触碰**：`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspaces.json`、`config.toml`。**（0009 把 `workspaces.json` 改为空工作区注销路径的唯一受控写入例外；`workspace-trust/` 继续绝不触碰。）**
 - **kimi-code 运行中不阻止**：检测到 `com.kimi.code.desktop` 时在预览里给一行建议退出的警告，但不禁用「确定」。**（0009：desktop 运行时跳过工作区级动作，只删 session。）**
 - **完成后触发一次完整刷新**（与「立即刷新」同路径），使菜单里的用量数字与被删掉的数据一致。

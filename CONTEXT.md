@@ -13,11 +13,11 @@ _Avoid_: 状态栏 app、系统托盘 app、后台服务
 _Avoid_: 状态栏图标、托盘图标
 
 **Provider**:
-kimi-code 经 `config.toml` 的 `[providers.*]` 段配置的第三方模型服务商或订阅网关；每个 Provider 暴露一个查询余额 / 配额的 HTTPS 端点与一份凭据。当前生效三个：DeepSeek（账户余额）、OpenCode Go（订阅配额）与 Kimi（开放平台可用余额）。OpenCode Go 曾在 2026-11 停用，恢复启用见 `docs/adr/0010-disable-opencode-go.md` 的 Amendments。
+kimi-code 经 `config.toml` 的 `[providers.*]` 段配置的第三方模型服务商或订阅网关；每个 Provider 暴露一个查询余额 / 配额的 HTTPS 端点与一份凭据。当前生效四个：DeepSeek（账户余额）、OpenCode Go（订阅配额）、CommandCode（订阅配额）与 Kimi（开放平台可用余额）。OpenCode Go 曾在 2026-11 停用，恢复启用见 `docs/adr/0010-disable-opencode-go.md` 的 Amendments。
 _Avoid_: 服务商、模型提供方、平台
 
 **Provider Name**:
-`[providers.<name>]` 的段名，逐字使用（`DeepSeek`、`OpenCode Go`，后者含空格）；它同时是配置键与菜单 section 的标题。`Kimi` 没有对应的 provider 段，这个名字只承担菜单标题与 `default_model` 前缀匹配。
+`[providers.<name>]` 的段名，逐字使用（`DeepSeek`、`OpenCode Go` 含空格、`CommandCode` 无空格）；它同时是配置键与菜单 section 的标题。`Kimi` 没有对应的 provider 段，这个名字只承担菜单标题与 `default_model` 前缀匹配。
 _Avoid_: provider id、provider key、显示名
 
 **Balance**:
@@ -153,7 +153,7 @@ Chat Session 的归属单位，取 `state.json` 的 `cwd`（绝对路径）；�
 _Avoid_: 工作目录、项目、仓库、侧边栏条目
 
 **Workspace Registry**:
-`~/.kimi-code/workspaces.json`，kimi-code desktop 侧边栏的工作区注册表；顶层是 `workspaces`（id → root / name / 时间戳）与 `deleted_workspace_ids`。它不存 session 列表。
+`~/.kimi-code/projects.json`，kimi-code desktop 侧边栏的工作区注册表（schema v2）；顶层是 `projects`（id → root / name / kind / additional_dirs / 时间戳）与 `deleted_project_ids`。它不存 session 列表。
 _Avoid_: 工作区配置、workspace 数据库
 
 **Registered Workspace**:
@@ -165,11 +165,11 @@ _Avoid_: 工作区条目、UI 工作区、注册项
 _Avoid_: 别名、重复工作区、旧 id
 
 **Workspace Tombstone**:
-`deleted_workspace_ids` 里的一个 id，用来阻止 kimi-code desktop 启动时从 `session_index.jsonl` 自动补录回已注销的工作区。重新打开该文件夹会清除 tombstone 并重新注册。
+`deleted_project_ids` 里的一个 id，用来阻止 kimi-code desktop 启动时从 `session_index.jsonl` 自动补录回已注销的工作区。重新打开该文件夹会清除 tombstone 并重新注册。
 _Avoid_: 删除标记、墓碑记录、黑名单
 
 **Empty Workspace**:
-一个 Registered Workspace 在本次清理计划执行后，其所有 alias bucket 里都没有任何 Chat Session 目录。root 目录不存在也算空。与「这个 Workspace 没有可删的 session」不是一回事。
+一个 Registered Workspace 在本次清理计划执行后，其所有 alias bucket 以及 `additional_dirs` 对应目录里都没有任何 Chat Session 目录。root 目录不存在也算空。与「这个 Workspace 没有可删的 session」不是一回事。
 _Avoid_: 空目录、无会话工作区、废弃工作区
 
 **Empty Bucket**:

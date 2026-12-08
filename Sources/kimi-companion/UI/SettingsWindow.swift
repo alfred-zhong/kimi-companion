@@ -9,6 +9,9 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     static let autoKey = "menuBarAuto"
     static let cleanupKeepCountKey = "cleanupKeepCount"
     static let cleanupRetentionDaysKey = "cleanupRetentionDays"
+    /// 上一次「更换 OpenCode Go session 标识」的时间（ADR-0018）；
+    /// 只用于菜单项后缀，不参与任何判定。
+    static let lastOpenCodeSessionRotationKey = "opencodeSessionLastRotated"
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
     public static let defaultCleanupKeepCount = 3
@@ -41,6 +44,18 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// 只删除最后更新早于 N 天的 session；`0` = 不限天数。
     @Published public var cleanupRetentionDays: Int {
         didSet { defaults.set(cleanupRetentionDays, forKey: Self.cleanupRetentionDaysKey) }
+    }
+
+    /// 「上次更换」时间。刻意不是 `@Published`：菜单每次打开都重建，不需要变更通知。
+    public var lastOpenCodeSessionRotation: Date? {
+        get { defaults.object(forKey: Self.lastOpenCodeSessionRotationKey) as? Date }
+        set {
+            if let newValue {
+                defaults.set(newValue, forKey: Self.lastOpenCodeSessionRotationKey)
+            } else {
+                defaults.removeObject(forKey: Self.lastOpenCodeSessionRotationKey)
+            }
+        }
     }
 
     private let defaults: UserDefaults

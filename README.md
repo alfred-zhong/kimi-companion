@@ -9,9 +9,9 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
   - OpenCode Go → `16%`（5h 滚动窗口已用百分比）
   - Kimi → `¥49.59`（开放平台可用余额，CNY）
   - 自动 → 按 `config.toml` 的 `default_model` 解析出上述某个 Provider（解析不出显示 `⚠︎模型`）
-- 弹出菜单（每个 Provider 的 section 永远都在；菜单栏显示的那个置顶，其余按 DeepSeek → OpenCode Go → Kimi 相对顺序）：
+- 弹出菜单（每个 Provider 的 section 永远都在；菜单栏显示的那个置顶，其余按 DeepSeek → OpenCode Go → CommandCode → Kimi 相对顺序）：
   - `DeepSeek`：余额行
-  - `OpenCode Go`：5h / 7d / 月度三窗口进度条行（各自重置倒计时）
+  - `OpenCode Go`：5h / 7d / 月度三窗口进度条行（各自重置倒计时），段末可手动「更换 OpenCode Go session 标识」
   - `Kimi`：余额行
   - `今日 · 请求 · ↑输入 · ↓输出 · ⚡缓存读取 · 🎯hit%`：**全部会话合并**的一份今日用量，不按 Provider 或模型区分
   - `近N次 · 输出速度 · 首字延迟`：今日最近 10 次成功调用的性能（样本不足时写实际次数，无样本时隐藏整行）
@@ -21,11 +21,12 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
   - `清理 session 文件…`：扫描 `~/.kimi-code` 并弹出预览，确认后删除过老的会话（见下）
   - `退出`
 - 自动定时刷新，默认 60s，可在偏好面板调为 30 / 60 / 120s；每次刷新实时查询 Provider 并**增量**读取会话日志，无磁盘缓存。
+- 「更换 OpenCode Go session 标识」：纯手动，点一下就把 `~/.kimi-code/config.toml` 里 `[providers."OpenCode Go".custom_headers].x-opencode-session` 换成新的 UUIDv4（只改这一个键、文本原位替换、`.tmp` 原子写、不备份），弹窗展示旧值 → 新值并自动复制新值到剪贴板；菜单项后缀显示上次更换时间。写入失败时给具体中文原因并保证原文件不动；结果提示「若桌面端未生效，请重启 Kimi Code」。桌面端运行时可能在重写该文件，竞争窗口靠「写前二次读」收窄（决策见 `docs/adr/0018-rotate-opencode-session-header.md`）。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`。下拉菜单给出可照抄去改配置的中文说明。
 
 ## 清理 session 文件
 
-菜单里的 `清理 session 文件…` 是 app **唯一的破坏性操作**，机制是直接删文件系统 + 受控写 `~/.kimi-code/workspaces.json`（不走 kimi-code 的本地 HTTP 接口，也不 shell-out 任何外部进程）。点击后的流程是：后台扫描 → 弹出预览（相当于脚本的 dry-run，分别列出**将被删除**的会话与**将被注销**的空工作区）→ 点「确定」才真删 / 真注销、点「取消」什么都不做 → 再弹结果，并触发一次完整刷新。
+菜单里的 `清理 session 文件…` 是 app **唯一的破坏性操作**，机制是直接删文件系统 + 受控写 `~/.kimi-code/projects.json`（不走 kimi-code 的本地 HTTP 接口，也不 shell-out 任何外部进程）。点击后的流程是：后台扫描 → 弹出预览（相当于脚本的 dry-run，分别列出**将被删除**的会话与**将被注销**的空工作区）→ 点「确定」才真删 / 真注销、点「取消」什么都不做 → 再弹结果，并触发一次完整刷新。
 
 保留策略是**合取**（三条全部成立才删），参数在偏好面板里：
 
@@ -42,14 +43,14 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 2. `server/events/session_*.jsonl` 里不对应任何现存会话的孤儿事件流；
 3. `session_index.jsonl` 里指向已消失目录的行；
 4. `file-history/<桶>` 里目录已不存在的账本条目；
-5. **空工作区**：一个注册工作区在本次删除后所有 alias bucket 都没有会话目录时，从 `workspaces.json` 注销（同 root 的全部 alias 条目一起移除，id 写进 `deleted_workspace_ids`），并回收它的空 bucket 与空 `file-history` 账本。root 目录本身不删；重新打开该文件夹可恢复注册。
+5. **空工作区**：一个注册工作区在本次删除后所有 alias bucket（含 `additional_dirs`）都没有会话目录时，从 `projects.json` 注销（同 root 的全部项目条目一起移除，id 写进 `deleted_project_ids`），并回收它的空 bucket 与空 `file-history` 账本。root 目录本身不删；重新打开该文件夹可恢复注册。
 6. **无主附件**：`~/.kimi-code/files/` 里没有任何现存会话引用的附件（聊天里粘贴 / 拖入的截图与图片），并从 `file/index.json` 摘掉对应条目。判据是「扫现存会话的 `wire.jsonl` / `media/meta` / `tasks` 输出等文本，出现过 `f_<id>` 才算有主」，再叠加一道 30 分钟保护（刚粘贴、日志还没落盘的不删）。只被本次删除的会话引用的附件也会一起回收；索引缺失 / 损坏时整轮跳过、只报原因。会话内 `media/` 的副本随会话目录一起删，不单独处理。
 
-逐项 best-effort（一个删不掉不影响其余的，失败路径在结果弹窗里上报）。`__global__.jsonl` 永不删；`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。`workspaces.json` 只在第 5 步受控读写：有改动才写，写前备份为 `workspaces.json.bak-<yyyyMMddHHmmss>`，原子替换，且 apply 前重新读取、只注销「此刻仍为空」的工作区；文件缺失 / 损坏时跳过工作区移除，绝不重建。`session_index.jsonl` 同理，写前备份为 `session_index.jsonl.bak-<yyyyMMddHHmmss>`。`file/index.json` 只在第 6 步受控改写：先改索引再删 blob（索引写失败就整轮放弃，不留指向空文件的条目），写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`，保留未知字段。
+逐项 best-effort（一个删不掉不影响其余的，失败路径在结果弹窗里上报）。`__global__.jsonl` 永不删；`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml` 一律不碰。`projects.json` 只在第 5 步受控读写：有改动才写，`.tmp` 原子替换，且 apply 前重新读取、只注销「此刻仍为空」的工作区；文件缺失 / 损坏 / `schema_version` 高于 2 时跳过工作区移除，绝不重建。`session_index.jsonl` 同理，有改动才写、原子替换。`file/index.json` 只在第 6 步受控改写：先改索引再删 blob（索引写失败就整轮放弃，不留指向空文件的条目），保留未知字段。三个文件都**不生成 `.bak` 备份**。
 
-**Kimi Code 桌面端运行时只会删会话**（避免与它的整文件重写竞争）：跳过工作区注销与附件回收，**不写** `workspaces.json` / `file/index.json`，预览与结果都会说明「退出后再次清理」。desktop 的工作区列表不会立即刷新，通常需要重启 Kimi Code 才能看到空工作区消失。
+**Kimi Code 桌面端运行时只会删会话**（避免与它的整文件重写竞争）：跳过工作区注销与附件回收，**不写** `projects.json` / `file/index.json`，预览与结果都会说明「退出后再次清理」。desktop 监听 `projects.json`，空工作区通常会自动从侧边栏消失；renderer 缓存未刷新时等一次 session resync 或重启 Kimi Code。
 
-**删除与注销不可撤销**（不进废纸篓、没有 undo；附件删掉后，即使会话还在，那条消息的附件也打不开）。决策与取舍见 `docs/adr/0007-session-cleanup-in-app.md`、`docs/adr/0009-empty-workspace-cleanup.md` 与 `docs/adr/0015-attachment-cleanup.md`。
+**删除与注销不可撤销**（不进废纸篓、没有 undo，写盘也不留备份；附件删掉后，即使会话还在，那条消息的附件也打不开）。决策与取舍见 `docs/adr/0007-session-cleanup-in-app.md`、`docs/adr/0009-empty-workspace-cleanup.md`、`docs/adr/0015-attachment-cleanup.md` 与 `docs/adr/0017-no-cleanup-backups.md`。
 
 ## 支持的 Provider
 
@@ -57,11 +58,14 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 |---|---|---|
 | `DeepSeek` | 账户余额（CNY，形如 `¥65.92`） | `GET https://api.deepseek.com/user/balance` |
 | `OpenCode Go` | 5h / 7d / 月度窗口已用百分比 | `GET https://opencode.ai/zen/go/v1/usage` |
+| `CommandCode` | 5h / 7d / 月度窗口已用百分比（纯百分比，不显示美元） | `GET https://api.commandcode.ai/alpha/billing/credits` 等三个端点 |
 | `Kimi` | 开放平台可用余额（CNY，形如 `¥49.59`） | `GET https://api.moonshot.cn/v1/users/me/balance` |
 
-三个都用 `Authorization: Bearer <api_key>`，超时 10 秒。`DeepSeek` / `OpenCode Go` 的 `base_url` 若在 `config.toml` 里配了则以它为准（去掉尾部 `/` 后拼接路径）；非 HTTPS 或不带 host 的值会被忽略并回退到上表的官方默认地址。**`Kimi` 不适用这条**：地址写死国内站 `api.moonshot.cn`，`base_url` 一律不读——响应里没有 currency 字段，币种由站点隐含（`api.moonshot.cn` = CNY，`api.moonshot.ai` = USD），本 app 只服务国内站。
+四个都用 `Authorization: Bearer <api_key>`，超时 10 秒。`DeepSeek` / `OpenCode Go` 的 `base_url` 若在 `config.toml` 里配了则以它为准（去掉尾部 `/` 后拼接路径）；非 HTTPS 或不带 host 的值会被忽略并回退到上表的官方默认地址。**`Kimi` 不适用这条**：地址写死国内站 `api.moonshot.cn`，`base_url` 一律不读——响应里没有 currency 字段，币种由站点隐含（`api.moonshot.cn` = CNY，`api.moonshot.ai` = USD），本 app 只服务国内站。
 
 `OpenCode Go` 的 `base_url` 允许按 **OpenAI 兼容地址**写（`https://opencode.ai/inference/go/openai/v1`，kimi-code 里常见）：配额接口挂在产品路径下，拼接 `/usage` 前会先摘掉 `openai` 段，实际请求 `…/inference/go/v1/usage`；直接拼会得到 404。老写法 `https://opencode.ai/zen/go/v1` 行为不变。
+
+`CommandCode` 的配额取自三个**未公开**的 `/alpha/*` 端点（`billing/credits`、`billing/subscriptions`、`usage/summary`），并发请求：`billing/credits` 失败整段报错，另两个失败只影响月度窗口——`usage/summary` 缺失时月度行退化成 `月度 · 用量统计不可用`，`billing/subscriptions` 缺失时月度条仍显示但没有重置倒计时。三处刻意的处理（决策见 `docs/adr/0019-command-code-alpha-quota.md`）：窗口上限**随所用模型浮动**（实测 $70 额度模型为 5h `14` / 7d `35`），一律用响应里的 `cap` 算百分比；月度窗口服务端不下发，额度由「剩余 + 本账期已花」推导；全局 `limited` 不是限流信号，只认每个窗口自己的 `exceeded`。`/alpha/*` 挂在裸域名下，`base_url` 若写成 OpenAI 兼容地址（`…/provider/v1`）会先摘掉该后缀再拼接。菜单栏 logo 由 `Tools/make-provider-logo.swift` 从官方图标提取白色线条生成（直接拷官方 PNG 会渲染成实心方块）。
 
 `Kimi` 展示的 `data.available_balance` = 现金 + 代金券，就是「还能不能调用推理 API」的那个数：`≤ 0` 时该行会追加 ` ⚠`。`code != 0`、`status != true`、`data` 缺失或三个余额字段（`available_balance` / `voucher_balance` / `cash_balance`）任一不可解析都判为 `响应解析失败`，绝不展示凭空的 `¥0.00`。凭据来源见下「`Kimi` 的凭据例外」。
 
@@ -134,9 +138,9 @@ swift run kimi-companion --self-check
 
 ## 切换菜单栏展示的 Provider
 
-打开下拉菜单 →「菜单栏显示 ▸」→ 选中「自动」、`DeepSeek`、`OpenCode Go` 或 `Kimi`（当前项带 ✓）。
+打开下拉菜单 →「菜单栏显示 ▸」→ 选中「自动」、`DeepSeek`、`OpenCode Go`、`CommandCode` 或 `Kimi`（当前项带 ✓）。
 
-- 选中的 Provider 的 section 会移到下拉菜单**最上面**（其余保持 DeepSeek → OpenCode Go → Kimi 的相对顺序），下次打开菜单即可看到。「菜单栏显示 ▸」子菜单本身仍按固定顺序排列，不跟着置顶（否则每次点完条目都会跳位）。
+- 选中的 Provider 的 section 会移到下拉菜单**最上面**（其余保持 DeepSeek → OpenCode Go → CommandCode → Kimi 的相对顺序），下次打开菜单即可看到。「菜单栏显示 ▸」子菜单本身仍按固定顺序排列，不跟着置顶（否则每次点完条目都会跳位）。
 - 选择会持久化到 UserDefaults，重启后保持。
 - **首次运行**时按 `config.toml` 的 `default_model` 前缀推导一次初值（推导不出则用 `DeepSeek`）；此后由你的显式选择（或「自动」模式）决定。
 - 「自动」模式每个刷新周期按 `default_model` 重新解析，在 kimi-code 里换了默认模型后菜单栏会跟着换；解析不出（未设置、或指向本 app 不支持的 Provider，例如 first-party `managed:kimi-code`）时菜单栏显示 `⚠︎模型`，菜单里给出未匹配的前缀，**不会**退回某个 Provider 顶替。选任一 Provider 即退出自动。
@@ -154,8 +158,8 @@ swift run kimi-companion --self-check
 - **仅本机 ad-hoc 签名**（`codesign --force --deep --sign -`），未做 Developer ID 公证，不适合分发。
 - **构建环境是 Command Line Tools only**：`xcodebuild` 不可用；SwiftUI 视图状态用 `ObservableObject` + `@ObservedObject`（`@State` 等宏展开的 property wrapper 在缺少 `libSwiftUIMacros.dylib` 的 CLT 环境下编不过）。
 - **日志时间戳依赖时钟**：系统时钟被回拨时，增量读取会丢弃全部游标状态并退化为一次全量重扫。
-- **清理不阻止 kimi-code 运行**：磁盘上没有可靠信号能判断一个会话是否正被打开着（`state.json` 没有 busy 字段、会话目录里没有锁文件），只能靠 30 分钟活跃保护缩小概率。检测到 Kimi Code 桌面端在运行时，预览里会给一行警告但不禁用「确定」；同时**跳过工作区注销与附件回收**（不写 `workspaces.json` / `file/index.json`、不删空 bucket / 空账本、不删 blob），退出 desktop 后再次清理即可。终端里的 CLI 检测不到。
-- **空工作区消失不会立即反映到 desktop UI**：renderer 只在启动加载与 session resync 时重新拉工作区列表，通常需要重启 Kimi Code 才能看到。
+- **清理不阻止 kimi-code 运行**：磁盘上没有可靠信号能判断一个会话是否正被打开着（`state.json` 没有 busy 字段、会话目录里没有锁文件），只能靠 30 分钟活跃保护缩小概率。检测到 Kimi Code 桌面端在运行时，预览里会给一行警告但不禁用「确定」；同时**跳过工作区注销与附件回收**（不写 `projects.json` / `file/index.json`、不删空 bucket / 空账本、不删 blob），退出 desktop 后再次清理即可。终端里的 CLI 检测不到。
+- **空工作区消失会随 `projects.json` 的变更刷新**：desktop 监听该文件，外部改写通常会触发工作区列表刷新；若 renderer 仍有缓存，等一次 session resync 即可。
 
 ## 架构
 
@@ -169,7 +173,8 @@ swift run kimi-companion --self-check
 - `0006-combined-usage.md` — 为什么用量是合并的一份、不再按 Provider / model 区分
 - `0007-session-cleanup-in-app.md` — 为什么在 app 内直接删文件系统做清理，以及保留策略为何是合取
 - `0008-kimi-balance-scope-and-currency.md` — `Kimi` 余额的范围与币种：为什么端点写死国内站、币种恒为 CNY，以及为什么凭据取自内置工具服务段而非 `[providers.*]`
-- `0009-empty-workspace-cleanup.md` — 为什么允许 Keep Count = 0，以及为什么 `workspaces.json` 从绝不触碰变成受控写入（空工作区注销）
+- `0009-empty-workspace-cleanup.md` — 为什么允许 Keep Count = 0，以及空工作区注销的基本规则
+- `0016-empty-workspace-cleanup-projects-json.md` — 为什么注销的目标从 `workspaces.json` 换成 `projects.json`（schema v2）
 - `0010-disable-opencode-go.md` — 为什么曾把 OpenCode Go 从 `supported` 摘掉（实现保留），以及恢复启用的方式
 - `0011-deepseek-pricing-period.md` — DeepSeek 峰谷计价的菜单栏 / 菜单标记
 - `0012-selected-provider-first-in-menu.md` — 为什么菜单里把选中的 Provider 置顶，而选择器子菜单保持固定顺序

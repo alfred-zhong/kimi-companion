@@ -188,7 +188,7 @@ public struct OpenCodeGoProvider: BalanceProvider {
             balance: rolling.usedPercent,
             currency: .percent,
             usedPercent: rolling.usedPercent,
-            resetRemaining: max(0, rolling.resetsAt.timeIntervalSince(Date())),
+            resetRemaining: rolling.resetsAt.map { max(0, $0.timeIntervalSince(Date())) },
             quotaWindows: windows
         )
     }
@@ -343,6 +343,230 @@ public struct KimiProvider: BalanceProvider {
     }
 }
 
+// MARK: - CommandCode
+
+/// Command Code（`commandcode.ai`，GOAT 等订阅套餐）配额 provider。
+///
+/// 与 `OpenCode Go` 同形——三窗口已用百分比——但额度是**美元**：5h 与 7d 有服务端下发的
+/// 动态上限，月度窗要自己推导。接口**没有官方文档**（决策与实测坑见
+/// `docs/adr/0019-command-code-alpha-quota.md`）：
+///
+/// | 端点 | 用途 | 失败时 |
+/// |---|---|---|
+/// | `GET <base>/alpha/billing/credits` | `monthlyCredits` + `windowLimits.{fiveHour,weekly}` | 整段失败 |
+/// | `GET <base>/alpha/billing/subscriptions` | `planId` + `currentPeriodEnd`（月度重置点） | 月度窗无倒计时 |
+/// | `GET <base>/alpha/usage/summary` | `totalMonthlyCredits`（月度已花） | 月度窗消失，留一条说明 |
+///
+/// 四条实测坑：
+/// 1. **没有月度窗口对象**：`windowLimits` 只有 `fiveHour` / `weekly`。月度分母只能是
+///    `monthlyCredits + usage.totalMonthlyCredits`（剩余 + 本期已花），实测 69.9369 + 0.0631
+///    = 70.00，正好是该模型的 $70 额度。
+/// 2. **上限随模型浮动**：实测 5h `cap 14`、7d `cap 35`，恰为 $70 额度的 20% / 50%。
+///    因此**绝不硬编码 20 / 50**，一律用响应里的 `cap` 算百分比 —— 换到 $100 额度的模型
+///    时同一份 `used` 会得到不同的百分比。
+/// 3. **全局 `limited` 不是限流信号**：实测 `limited: true` 而两窗 `exceeded: false`、
+///    全局 `exceeded: null`。只看每窗自己的 `exceeded`。
+/// 4. **`/alpha/*` 挂在裸域名下**，不是 `base_url` 的 `/provider/v1` 前缀下；kimi-code 里
+///    `base_url` 配的是 OpenAI 兼容地址 `https://api.commandcode.ai/provider/v1`，
+///    故先摘掉 `/provider/v1` 再拼 `/alpha/*`。Cloudflare 还会按 UA 拦（Python urllib
+///    实测 1010），因此显式声明一个 CLI 风格的 UA。
+///
+/// 三个请求并发发出：它们互不依赖（`summary` 忽略查询参数），串行会白等两次 RTT。
+public struct CommandCodeProvider: BalanceProvider {
+    public let id: ProviderID = .commandCode
+    /// config.toml 的 `base_url`（OpenAI 兼容地址）。
+    public let baseURL: String?
+
+    public init(baseURL: String? = nil) {
+        self.baseURL = baseURL
+    }
+
+    public static let defaultBaseURL = "https://api.commandcode.ai/provider/v1"
+
+    /// `/alpha/*` 所在的 base：去尾斜杠，并摘掉 OpenAI 兼容地址的 `/provider/v1` 后缀。
+    /// 例：`https://api.commandcode.ai/provider/v1` → `https://api.commandcode.ai`。
+    public static func alphaBaseURL(_ raw: String?) -> String {
+        let base = normalizeBaseURL(raw, fallback: defaultBaseURL)
+        for suffix in ["/provider/v1", "/provider"] where base.hasSuffix(suffix) {
+            return String(base.dropLast(suffix.count))
+        }
+        return base
+    }
+
+    public static func creditsURL(baseURL: String?) -> URL {
+        URL(string: alphaBaseURL(baseURL) + "/alpha/billing/credits")!
+    }
+
+    public static func subscriptionsURL(baseURL: String?) -> URL {
+        URL(string: alphaBaseURL(baseURL) + "/alpha/billing/subscriptions")!
+    }
+
+    public static func usageSummaryURL(baseURL: String?) -> URL {
+        URL(string: alphaBaseURL(baseURL) + "/alpha/usage/summary")!
+    }
+
+    /// Cloudflare 会按 UA 拦请求（`Python-urllib/*` → 1010）；显式声明身份而不是靠默认 UA。
+    static let requestHeaders = [
+        "User-Agent": "kimi-companion (CommandCode provider)",
+        "Accept": "application/json",
+    ]
+
+    public func hasCredential(creds: any CredentialSource) -> Bool {
+        creds.resolve(id.configSectionName) != nil
+    }
+
+    public func fetch(creds: any CredentialSource, http: HTTPClient) async throws -> BalanceResult {
+        guard let key = creds.resolve(id.configSectionName) else {
+            throw HTTPError.missingCredential
+        }
+        // 三个请求并发：`credits` 是硬依赖，另两个只服务月度窗。
+        // `headers` 必须在这里定稿成 let：`async let` 的闭包里捕获 var 在 Swift 6 会直接报错。
+        var mutableHeaders = Self.requestHeaders
+        mutableHeaders["Authorization"] = "Bearer \(key)"
+        let headers = mutableHeaders
+
+        async let creditsTask = http.get(url: Self.creditsURL(baseURL: baseURL), headers: headers, timeoutSeconds: 10)
+        async let subscriptionsTask = http.get(url: Self.subscriptionsURL(baseURL: baseURL), headers: headers, timeoutSeconds: 10)
+        async let summaryTask = http.get(url: Self.usageSummaryURL(baseURL: baseURL), headers: headers, timeoutSeconds: 10)
+
+        // 先等硬依赖：它失败就整段失败，不必等另外两个（`async let` 仍在飞，作用域结束会取消）。
+        let creditsResponse = try await creditsTask
+
+        // 另两个的失败只影响月度窗，收敛成 nil 而不是抛出。
+        let subscriptionsData: Data?
+        do { subscriptionsData = try await subscriptionsTask.0 } catch { subscriptionsData = nil }
+        let summaryData: Data?
+        do { summaryData = try await summaryTask.0 } catch { summaryData = nil }
+        return try Self.decode(
+            credits: creditsResponse.0,
+            subscriptions: subscriptionsData,
+            summary: summaryData
+        )
+    }
+
+    /// 解码三份响应的组合。
+    ///
+    /// `credits` 缺失 / 两窗任一不可用 → `invalidResponse`（不画半截报告）。
+    /// 月度窗：分母 = `monthlyCredits + totalMonthlyCredits`，重置点取 `currentPeriodEnd`；
+    /// 任一输入缺失就退化成一条 `QuotaWindowGap`，而不是猜一个数字。
+    public static func decode(credits: Data, subscriptions: Data?, summary: Data?) throws -> BalanceResult {
+        guard let creditsJSON = jsonObject(credits),
+              let windowsRaw = creditsJSON["windowLimits"] as? [String: Any]
+        else {
+            throw HTTPError.invalidResponse
+        }
+
+        let fiveHour = try decodeWindow(
+            windowsRaw["fiveHour"] as? [String: Any],
+            id: "5h",
+            label: "5h"
+        )
+        let weekly = try decodeWindow(
+            windowsRaw["weekly"] as? [String: Any],
+            id: "7d",
+            label: "7d"
+        )
+
+        var windows = [fiveHour, weekly]
+        var gaps: [QuotaWindowGap] = []
+
+        let creditsBlock = creditsJSON["credits"] as? [String: Any]
+        let monthlyCredits = jsonDouble(creditsBlock?["monthlyCredits"])
+            ?? jsonDouble(creditsBlock?["monthly_credits"])
+        let periodEnd = subscriptions.flatMap { subscriptionsJSON -> Date? in
+            guard let json = jsonObject(subscriptionsJSON) else { return nil }
+            let data = (json["data"] as? [String: Any]) ?? (json["subscription"] as? [String: Any])
+            return dateField(data ?? [:], keys: ["currentPeriodEnd", "current_period_end"])
+        }
+        let spentThisPeriod: Double? = summary.flatMap { summaryData -> Double? in
+            guard let json = jsonObject(summaryData) else { return nil }
+            let root = (json["data"] as? [String: Any]) ?? json
+            return jsonDouble(root["totalMonthlyCredits"]) ?? jsonDouble(root["total_credits"])
+        }
+
+        switch (monthlyCredits, spentThisPeriod) {
+        case let (remaining?, spent?):
+            let denominator = remaining + spent
+            if denominator > 0 {
+                let used = min(100, max(0, spent / denominator * 100))
+                windows.append(QuotaWindow(
+                    id: "monthly",
+                    label: "月度",
+                    usedPercent: used,
+                    status: "ok",
+                    resetsAt: periodEnd
+                ))
+            } else {
+                gaps.append(QuotaWindowGap(label: "月度", reason: "额度为 0"))
+            }
+        case (nil, _):
+            gaps.append(QuotaWindowGap(label: "月度", reason: "缺少余额字段"))
+        case (_, nil):
+            gaps.append(QuotaWindowGap(label: "月度", reason: "用量统计不可用"))
+        }
+
+        return BalanceResult(
+            provider: .commandCode,
+            balance: fiveHour.usedPercent,
+            currency: .percent,
+            usedPercent: fiveHour.usedPercent,
+            resetRemaining: fiveHour.resetsAt.map { max(0, $0.timeIntervalSince(Date())) },
+            quotaWindows: windows,
+            quotaWindowGaps: gaps
+        )
+    }
+
+    /// 单个窗口解码。`cap <= 0` 或 `used` 不可解析 → `invalidResponse`（不画 `0 / 0` 的假条）。
+    /// `isOK` 只看本窗 `exceeded`，不看全局 `limited`（实测它恒为 true）。
+    static func decodeWindow(_ raw: [String: Any]?, id: String, label: String) throws -> QuotaWindow {
+        guard let raw,
+              let used = jsonDouble(raw["used"]),
+              let cap = jsonDouble(raw["cap"]),
+              used.isFinite, cap.isFinite, cap > 0
+        else {
+            throw HTTPError.invalidResponse
+        }
+        let exceeded = (raw["exceeded"] as? Bool) ?? false
+        let percent = min(100, max(0, used / cap * 100))
+        return QuotaWindow(
+            id: id,
+            label: label,
+            usedPercent: percent,
+            status: exceeded ? "exceeded" : "ok",
+            resetsAt: dateField(raw, keys: ["resetAt", "reset_at", "resetsAt"])
+        )
+    }
+
+    /// 宽松取时间：接受 epoch 秒 / 毫秒 / ISO 字符串。
+    static func dateField(_ raw: [String: Any], keys: [String]) -> Date? {
+        for key in keys {
+            guard let value = raw[key] else { continue }
+            if let text = value as? String {
+                if let date = parseISO(text) { return date }
+                if let number = Double(text) { return epochDate(number) }
+            }
+            if let number = value as? NSNumber { return epochDate(number.doubleValue) }
+        }
+        return nil
+    }
+
+    /// epoch 数值 → `Date`；`< 1e12` 视为秒，否则视为毫秒。
+    static func epochDate(_ value: Double) -> Date? {
+        guard value > 0, value.isFinite else { return nil }
+        return Date(timeIntervalSince1970: value < 1e12 ? value : value / 1000)
+    }
+
+    static func jsonObject(_ data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// ISO 时间戳解析（与 `OpenCodeGoProvider.parseISO` 同一套兜底）。
+    static func parseISO(_ s: String) -> Date? {
+        OpenCodeGoProvider.parseISO(s)
+    }
+}
+
+
 // MARK: - Registry
 
 public enum BalanceRegistry {
@@ -357,6 +581,8 @@ public enum BalanceRegistry {
             return DeepSeekProvider(baseURL: config?.provider(id.configSectionName)?.baseURL)
         case .opencodeGo:
             return OpenCodeGoProvider(baseURL: config?.provider(id.configSectionName)?.baseURL)
+        case .commandCode:
+            return CommandCodeProvider(baseURL: config?.provider(id.configSectionName)?.baseURL)
         // `Kimi` 的地址与币种写死国内站，刻意不读 `base_url`（ADR-0008）。
         case .kimi: return KimiProvider()
         case .unknown: return nil

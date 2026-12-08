@@ -4,7 +4,7 @@
 
 ## Status
 
-已采纳（Accepted）。
+已采纳（Accepted）。其中「写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`」已被 [0017](0017-no-cleanup-backups.md) 取代；其余决策继续有效。
 
 ## Context
 
@@ -25,7 +25,7 @@
 - **引用读不全就整轮跳过**：任一文本读取失败或会话目录枚举出错，附件阶段整体跳过并报原因。「少认一条引用」意味着多删一个附件，因此宁可这一轮不清理。
 - **枚举以 `files/` 目录为准**：索引只提供原始文件名与 `created_at`。索引里缺条目不影响发现 blob（回退 mtime），但索引**缺失 / 损坏 / 不可写**时整轮跳过 —— 与 `workspaces.json` 同一纪律，绝不重建。
 - **先改索引、再删 blob**：索引写失败就整轮放弃，不留下「索引里有、磁盘上没有」的条目（desktop UI 会点了才报错）。反过来 blob 删失败只会留下索引里看不到的孤儿文件，下一次扫描仍能从目录枚举里发现并补删。
-- **写盘纪律**：有改动才写；写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`（同一秒追加 `-2`、`-3`…）；`.tmp` 原子替换；保留顶层未知字段与未命中条目原样不动；apply 前重读索引并只摘「此刻仍无引用」的条目。
+- **写盘纪律**：有改动才写；写前备份为 `file/index.json.bak-<yyyyMMddHHmmss>`（同一秒追加 `-2`、`-3`…）；`.tmp` 原子替换；保留顶层未知字段与未命中条目原样不动；apply 前重读索引并只摘「此刻仍无引用」的条目。**（备份已被 0017 取代：不再生成 `.bak`。）**
 - **Kimi Code desktop 运行时整轮跳过附件阶段**：不删 blob、不写 `file/index.json`，预览与结果都写「退出后再次清理」。
 - **文档落点**：本篇 + 同步 `AGENTS.md` / `README.md` / `GLOSSARY.md` / `CHANGELOG.md`。
 

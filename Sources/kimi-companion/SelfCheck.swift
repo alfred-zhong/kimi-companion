@@ -89,6 +89,34 @@ public enum SelfCheck {
             }
         }
 
+        /// 按路径返回不同响应的 fake：`CommandCode` 一次要打三个不同端点。
+        /// `failingPaths` 里的路径返回 500，用来验证分级降级。
+        final class RoutingHTTP: HTTPClient, @unchecked Sendable {
+            let bodies: [String: String]
+            let failingPaths: Set<String>
+            var requestedURLs: [String] = []
+            var requestedHeaders: [String: String] = [:]
+            private let lock = NSLock()
+
+            init(bodies: [String: String], failingPaths: Set<String> = []) {
+                self.bodies = bodies
+                self.failingPaths = failingPaths
+            }
+
+            func get(url: URL, headers: [String: String], timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse) {
+                lock.withLock {
+                    requestedURLs.append(url.absoluteString)
+                    requestedHeaders.merge(headers) { _, new in new }
+                }
+                let path = url.path
+                if failingPaths.contains(path) {
+                    throw HTTPError.server(status: 500)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data((bodies[path] ?? "{}").utf8), resp)
+            }
+        }
+
         let now = Date()
 
         // MARK: - TokenStats
@@ -169,7 +197,7 @@ public enum SelfCheck {
         check("Provider.kimi.rawValueLiteral", ProviderID.kimi.rawValue == "kimi")
         check("Provider.kimi.sectionName", ProviderID.kimi.configSectionName == "Kimi")
         check("Provider.kimi.displayName", ProviderID.kimi.displayName == "Kimi")
-        check("Provider.supportedOrder", ProviderID.supported == [.deepseek, .opencodeGo, .kimi])
+        check("Provider.supportedOrder", ProviderID.supported == [.deepseek, .opencodeGo, .commandCode, .kimi])
         check("Provider.supportedExcludesUnknown", !ProviderID.supported.contains(.unknown))
         check("Provider.allCasesIncludesUnknown", ProviderID.allCases.contains(.unknown))
         check("Provider.allCasesIncludesOpencodeGo", ProviderID.allCases.contains(.opencodeGo))
@@ -344,6 +372,134 @@ public enum SelfCheck {
             check("OpenCode.baseURLUsed", p.id == .opencodeGo)
         }
 
+        // MARK: - CommandCode 解码 / URL / 月度推导
+
+        do {
+            // 线上真实形状（2026-12 实测，GOAT 套餐、$70 额度模型）：
+            // 5h cap 14 与 7d cap 35 恰为月度额度的 20% / 50%，随所用模型浮动。
+            let credits = #"{"credits":{"belowThreshold":false,"creditThreshold":0,"monthlyCredits":69.936880867,"purchasedCredits":0,"freeCredits":0},"windowLimits":{"limited":true,"exceeded":null,"fiveHour":{"used":0.0631,"cap":14,"exceeded":false,"resetAt":1796719801412},"weekly":{"used":0.0631,"cap":35,"exceeded":false,"resetAt":1797306601412}},"sandboxAccess":true}"#
+            let subscriptions = #"{"success":true,"data":{"status":"active","currentPeriodStart":"2026-12-08T03:44:48.000Z","currentPeriodEnd":"2027-01-08T03:44:48.000Z","planId":"individual-goat","cancelAtPeriodEnd":false}}"#
+            let summary = #"{"totalCount":31,"totalCost":0.0489,"totalMonthlyCredits":0.0631,"totalTokensIn":1359526,"totalTokensOut":7373,"periodBasis":"billing-period"}"#
+
+            let result = try? CommandCodeProvider.decode(
+                credits: Data(credits.utf8),
+                subscriptions: Data(subscriptions.utf8),
+                summary: Data(summary.utf8)
+            )
+            check("CommandCode.decode.provider", result?.provider == .commandCode)
+            check("CommandCode.decode.currency", result?.currency == .percent)
+            check("CommandCode.decode.windowCount", result?.quotaWindows?.count == 3)
+            check("CommandCode.decode.windowOrder", result?.quotaWindows?.map(\.id) == ["5h", "7d", "monthly"])
+            check("CommandCode.decode.windowLabels", result?.quotaWindows?.map(\.label) == ["5h", "7d", "月度"])
+            check("CommandCode.decode.statusBarUsesFiveHour", result?.usedPercent == result?.quotaWindows?[0].usedPercent)
+            // 0.0631 / 14 = 0.4507%：官网四舍五入显示 0%。
+            check("CommandCode.decode.fiveHourPercent",
+                  abs((result?.quotaWindows?[0].usedPercent ?? -1) - 0.4507142857142857) < 0.0001)
+            check("CommandCode.decode.weeklyPercent",
+                  abs((result?.quotaWindows?[1].usedPercent ?? -1) - 0.1802857142857143) < 0.0001)
+            // 月度分母 = 剩余 69.9369 + 本期已花 0.0631 ≈ 70.00（该模型的 $70 额度）。
+            check("CommandCode.decode.monthlyPercent",
+                  abs((result?.quotaWindows?[2].usedPercent ?? -1) - 0.0901428791853788) < 0.001)
+            check("CommandCode.decode.noGaps", result?.quotaWindowGaps.isEmpty == true)
+            check("CommandCode.decode.allOK", result?.quotaWindows?.allSatisfy(\.isOK) == true)
+
+            // 全局 `limited: true` 不是限流信号：每窗自己的 exceeded 才作数。
+            check("CommandCode.decode.globalLimitedIgnored",
+                  result?.quotaWindows?.allSatisfy(\.isOK) == true)
+
+            // 窗口上限随模型浮动：同一份 used 配不同 cap 必须得到不同百分比。
+            // 这条断言专门防「把 14 / 35 写死」的回归。
+            let widerCap = #"{"credits":{"monthlyCredits":99.4},"windowLimits":{"fiveHour":{"used":0.0631,"cap":20,"exceeded":false},"weekly":{"used":0.0631,"cap":50,"exceeded":false}}}"#
+            let wide = try? CommandCodeProvider.decode(
+                credits: Data(widerCap.utf8), subscriptions: nil, summary: nil
+            )
+            check("CommandCode.decode.capScaling.fiveHour",
+                  abs((wide?.quotaWindows?[0].usedPercent ?? -1) - 0.3155) < 0.0001)
+            check("CommandCode.decode.capScaling.differsFromNarrowCap",
+                  wide?.quotaWindows?[0].usedPercent != result?.quotaWindows?[0].usedPercent)
+
+            // exceeded → 进度条红（isOK == false），status 落成 "exceeded"。
+            let exceeded = #"{"credits":{"monthlyCredits":1.0},"windowLimits":{"fiveHour":{"used":14,"cap":14,"exceeded":true},"weekly":{"used":5,"cap":35,"exceeded":false}}}"#
+            let lim = try? CommandCodeProvider.decode(credits: Data(exceeded.utf8), subscriptions: nil, summary: nil)
+            check("CommandCode.decode.exceeded.status", lim?.quotaWindows?[0].status == "exceeded")
+            check("CommandCode.decode.exceeded.isOK", lim?.quotaWindows?[0].isOK == false)
+            check("CommandCode.decode.exceeded.clampedTo100", lim?.quotaWindows?[0].usedPercent == 100)
+            check("CommandCode.decode.exceeded.siblingStillOK", lim?.quotaWindows?[1].isOK == true)
+
+            // 月度窗依赖另外两个端点：summary 缺失 → 月度退化成 gap，5h / 7d 照常。
+            let noSummary = try? CommandCodeProvider.decode(
+                credits: Data(credits.utf8), subscriptions: Data(subscriptions.utf8), summary: nil
+            )
+            check("CommandCode.decode.noSummary.windowCount", noSummary?.quotaWindows?.count == 2)
+            check("CommandCode.decode.noSummary.gapLabel", noSummary?.quotaWindowGaps.first?.label == "月度")
+            check("CommandCode.decode.noSummary.gapReason",
+                  noSummary?.quotaWindowGaps.first?.reason == "用量统计不可用")
+
+            // subscriptions 缺失 → 月度仍有百分比，只是没有重置时间（菜单不画倒计时）。
+            let noSubscriptions = try? CommandCodeProvider.decode(
+                credits: Data(credits.utf8), subscriptions: nil, summary: Data(summary.utf8)
+            )
+            check("CommandCode.decode.noSubscriptions.monthlyKept", noSubscriptions?.quotaWindows?.count == 3)
+            check("CommandCode.decode.noSubscriptions.noResetsAt",
+                  noSubscriptions?.quotaWindows?[2].resetsAt == nil)
+            check("CommandCode.decode.withSubscriptions.resetsAt",
+                  noSubscriptions?.quotaWindows?[1].resetsAt != nil)
+
+            // credits 缺 windowLimits / 窗口不可用 → invalidResponse，不画 0/0 的假条。
+            let noWindows = #"{"credits":{"monthlyCredits":69.9}}"#
+            check("CommandCode.decode.noWindowLimitsThrows",
+                  syncResult {
+                      try CommandCodeProvider.decode(credits: Data(noWindows.utf8), subscriptions: nil, summary: nil)
+                  }.failure == HTTPError.invalidResponse)
+            let zeroCap = #"{"credits":{"monthlyCredits":69.9},"windowLimits":{"fiveHour":{"used":1,"cap":0,"exceeded":false},"weekly":{"used":1,"cap":35,"exceeded":false}}}"#
+            check("CommandCode.decode.zeroCapThrows",
+                  syncResult {
+                      try CommandCodeProvider.decode(credits: Data(zeroCap.utf8), subscriptions: nil, summary: nil)
+                  }.failure == HTTPError.invalidResponse)
+            let missingCap = #"{"credits":{"monthlyCredits":69.9},"windowLimits":{"fiveHour":{"used":1,"exceeded":false},"weekly":{"used":1,"cap":35,"exceeded":false}}}"#
+            check("CommandCode.decode.missingCapThrows",
+                  syncResult {
+                      try CommandCodeProvider.decode(credits: Data(missingCap.utf8), subscriptions: nil, summary: nil)
+                  }.failure == HTTPError.invalidResponse)
+
+            // 字符串数值 / 秒级 epoch 也要收（字段漂移是未公开接口的常态）。
+            let driftedCredits = #"{"credits":{"monthly_credits":"69.9"},"windowLimits":{"fiveHour":{"used":"1.4","cap":"14","exceeded":false,"reset_at":1796719801},"weekly":{"used":1.4,"cap":35,"exceeded":false}}}"#
+            let driftSummary = #"{"data":{"total_credits":"0.1"}}"#
+            let drifted = try? CommandCodeProvider.decode(
+                credits: Data(driftedCredits.utf8), subscriptions: nil, summary: Data(driftSummary.utf8)
+            )
+            check("CommandCode.decode.drift.stringNumbers", abs((drifted?.quotaWindows?[0].usedPercent ?? -1) - 10) < 0.001)
+            check("CommandCode.decode.drift.snakeKeys", drifted?.quotaWindows?.count == 3)
+            check("CommandCode.decode.drift.secondsEpoch",
+                  abs((drifted?.quotaWindows?[0].resetsAt?.timeIntervalSince1970 ?? 0) - 1796719801) < 1)
+
+            // URL：kimi-code 的 base_url 是 OpenAI 兼容地址（`…/provider/v1`），
+            // `/alpha/*` 挂在裸域名下，必须摘掉该后缀。
+            check("CommandCode.url.configBase",
+                  CommandCodeProvider.creditsURL(baseURL: "https://api.commandcode.ai/provider/v1").absoluteString
+                      == "https://api.commandcode.ai/alpha/billing/credits")
+            check("CommandCode.url.trailingSlashFolded",
+                  CommandCodeProvider.creditsURL(baseURL: "https://api.commandcode.ai/provider/v1/").absoluteString
+                      == "https://api.commandcode.ai/alpha/billing/credits")
+            check("CommandCode.url.subscriptions",
+                  CommandCodeProvider.subscriptionsURL(baseURL: nil).absoluteString
+                      == "https://api.commandcode.ai/alpha/billing/subscriptions")
+            check("CommandCode.url.usageSummary",
+                  CommandCodeProvider.usageSummaryURL(baseURL: nil).absoluteString
+                      == "https://api.commandcode.ai/alpha/usage/summary")
+            check("CommandCode.url.alphaBaseStripsProvider",
+                  CommandCodeProvider.alphaBaseURL("https://api.commandcode.ai/provider/v1") == "https://api.commandcode.ai")
+            check("CommandCode.url.alphaBaseStripsProviderOnly",
+                  CommandCodeProvider.alphaBaseURL("https://api.commandcode.ai/provider") == "https://api.commandcode.ai")
+            check("CommandCode.url.bareHostUntouched",
+                  CommandCodeProvider.alphaBaseURL("https://api.commandcode.ai") == "https://api.commandcode.ai")
+            check("CommandCode.url.rejectsHTTP",
+                  CommandCodeProvider.creditsURL(baseURL: "http://api.commandcode.ai/provider/v1").absoluteString
+                      == "https://api.commandcode.ai/alpha/billing/credits")
+            // Cloudflare 按 UA 拦：请求头必须显式声明，且带 Authorization。
+            check("CommandCode.headers.hasUserAgent", CommandCodeProvider.requestHeaders["User-Agent"] != nil)
+        }
+
         // MARK: - Kimi 解码 / URL / 凭据预检
 
         do {
@@ -493,8 +649,8 @@ public enum SelfCheck {
             check("Registry.deepseek.readsBaseURL",
                   (BalanceRegistry.provider(for: .deepseek, config: cfg) as? DeepSeekProvider)?.baseURL == nil)
             check("Registry.unknown.nil", BalanceRegistry.provider(for: .unknown, config: cfg) == nil)
-            check("Registry.all.count", BalanceRegistry.all(config: cfg).count == 3)
-            check("Registry.all.order", BalanceRegistry.all(config: cfg).map(\.id) == [.deepseek, .opencodeGo, .kimi])
+            check("Registry.all.count", BalanceRegistry.all(config: cfg).count == ProviderID.supported.count)
+            check("Registry.all.order", BalanceRegistry.all(config: cfg).map(\.id) == ProviderID.supported)
             check("Registry.opencode.route",
                   BalanceRegistry.provider(for: .opencodeGo, config: cfg)?.id == .opencodeGo)
         }
@@ -549,6 +705,65 @@ public enum SelfCheck {
             let kimiThrown = syncResult { try await KimiProvider().fetch(creds: MapCredentialSource(), http: kimiNoCred) }
             check("Fetch.kimi.noCredential.throws", kimiThrown.failure == HTTPError.missingCredential)
             check("Fetch.kimi.noCredential.noRequest", kimiNoCred.calls == 0)
+
+            // CommandCode：三个 `/alpha/*` 端点并发；`credits` 是硬依赖，另两个失败各自降级。
+            let ccBodies: [String: String] = [
+                "/alpha/billing/credits":
+                    #"{"credits":{"monthlyCredits":69.936880867},"windowLimits":{"limited":true,"exceeded":null,"fiveHour":{"used":0.0631,"cap":14,"exceeded":false,"resetAt":1796719801412},"weekly":{"used":0.0631,"cap":35,"exceeded":false,"resetAt":1797306601412}}}"#,
+                "/alpha/billing/subscriptions":
+                    #"{"success":true,"data":{"planId":"individual-goat","currentPeriodEnd":"2027-01-08T03:44:48.000Z"}}"#,
+                "/alpha/usage/summary":
+                    #"{"totalCount":31,"totalMonthlyCredits":0.0631,"periodBasis":"billing-period"}"#,
+            ]
+            let ccHTTP = RoutingHTTP(bodies: ccBodies)
+            let ccResult = syncResult {
+                try await CommandCodeProvider(baseURL: "https://api.commandcode.ai/provider/v1")
+                    .fetch(creds: MapCredentialSource(values: ["CommandCode": "cc_test"]), http: ccHTTP)
+            }
+            check("Fetch.commandCode.ok", ccResult.value?.quotaWindows?.count == 3)
+            check("Fetch.commandCode.urls", Set(ccHTTP.requestedURLs) == [
+                "https://api.commandcode.ai/alpha/billing/credits",
+                "https://api.commandcode.ai/alpha/billing/subscriptions",
+                "https://api.commandcode.ai/alpha/usage/summary",
+            ])
+            check("Fetch.commandCode.auth", ccHTTP.requestedHeaders["Authorization"] == "Bearer cc_test")
+            check("Fetch.commandCode.userAgent", ccHTTP.requestedHeaders["User-Agent"]?.isEmpty == false)
+
+            // `credits` 失败 → 整段失败（另两个成功也不救）。
+            let ccCreditsDown = RoutingHTTP(bodies: ccBodies, failingPaths: ["/alpha/billing/credits"])
+            let ccDown = syncResult {
+                try await CommandCodeProvider().fetch(
+                    creds: MapCredentialSource(values: ["CommandCode": "cc_test"]), http: ccCreditsDown
+                )
+            }
+            check("Fetch.commandCode.creditsIsHardDependency", ccDown.failure != nil)
+
+            // `summary` 失败 → 5h / 7d 照常，月度退化成 gap。
+            let ccNoSummary = RoutingHTTP(bodies: ccBodies, failingPaths: ["/alpha/usage/summary"])
+            let ccPartial = syncResult {
+                try await CommandCodeProvider().fetch(
+                    creds: MapCredentialSource(values: ["CommandCode": "cc_test"]), http: ccNoSummary
+                )
+            }
+            check("Fetch.commandCode.summaryFailureKeepsWindows", ccPartial.value?.quotaWindows?.count == 2)
+            check("Fetch.commandCode.summaryFailureGap", ccPartial.value?.quotaWindowGaps.first?.label == "月度")
+
+            // `subscriptions` 失败 → 月度条还在，只是没有重置时间。
+            let ccNoSubs = RoutingHTTP(bodies: ccBodies, failingPaths: ["/alpha/billing/subscriptions"])
+            let ccNoReset = syncResult {
+                try await CommandCodeProvider().fetch(
+                    creds: MapCredentialSource(values: ["CommandCode": "cc_test"]), http: ccNoSubs
+                )
+            }
+            check("Fetch.commandCode.subscriptionsFailureKeepsMonthly", ccNoReset.value?.quotaWindows?.count == 3)
+            check("Fetch.commandCode.subscriptionsFailureNoReset",
+                  ccNoReset.value?.quotaWindows?[2].resetsAt == nil)
+
+            // 无凭据：三个请求一个都不发。
+            let ccNoCredHTTP = RoutingHTTP(bodies: ccBodies)
+            let ccNoCred = syncResult { try await CommandCodeProvider().fetch(creds: MapCredentialSource(), http: ccNoCredHTTP) }
+            check("Fetch.commandCode.noCredential.throws", ccNoCred.failure == HTTPError.missingCredential)
+            check("Fetch.commandCode.noCredential.noRequest", ccNoCredHTTP.requestedURLs.isEmpty)
 
             // 无凭据：不发请求。
             let noCredHTTP = RecordingHTTP()
@@ -719,6 +934,192 @@ public enum SelfCheck {
             }
         }
 
+        // MARK: - OpenCodeSessionHeader（文本外科手术）
+
+        do {
+            let newValue = "11111111-2222-4333-8444-555555555555"
+            let original = """
+            # keep me
+            default_model = "OpenCode Go/deepseek-v4.1-flash"
+
+            [providers."OpenCode Go"]
+            base_url = "https://opencode.ai/inference/go/openai/v1"
+            api_key = "oc_sk_test"
+
+            [providers."OpenCode Go".custom_headers]
+            x-opencode-session = "5DE874B9-054A-4015-A0F2-321432DAA7D3" # 固定值
+
+            [models."OpenCode Go/x"]
+            provider = "OpenCode Go"
+            """
+            check("SessionHeader.current", OpenCodeSessionHeader.currentValue(in: original)
+                  == "5DE874B9-054A-4015-A0F2-321432DAA7D3")
+            check("SessionHeader.current.missing",
+                  OpenCodeSessionHeader.currentValue(in: "[providers.DeepSeek]\napi_key = \"x\"\n") == nil)
+            if case .success(let updated) = OpenCodeSessionHeader.replacingValue(in: original, with: newValue) {
+                check("SessionHeader.replace.value",
+                      updated.contains("x-opencode-session = \"\(newValue)\" # 固定值"))
+                check("SessionHeader.replace.keepsComment", updated.contains("# keep me"))
+                check("SessionHeader.replace.keepsOtherKeys", updated.contains("api_key = \"oc_sk_test\""))
+                check("SessionHeader.replace.lineCount",
+                      updated.components(separatedBy: "\n").count == original.components(separatedBy: "\n").count)
+                check("SessionHeader.replace.roundTrip", OpenCodeSessionHeader.currentValue(in: updated) == newValue)
+            } else {
+                check("SessionHeader.replace.succeeds", false)
+            }
+
+            // 子表缺失：在文件末尾追加；provider 段内的其他内容不动。
+            let withoutHeaders = """
+            [providers."OpenCode Go"]
+            api_key = "oc_sk_test"
+            """
+            if case .success(let appended) = OpenCodeSessionHeader.replacingValue(in: withoutHeaders, with: newValue) {
+                check("SessionHeader.append.section", appended.contains("[providers.\"OpenCode Go\".custom_headers]"))
+                check("SessionHeader.append.key", appended.contains("x-opencode-session = \"\(newValue)\""))
+                check("SessionHeader.append.keepsExisting", appended.hasPrefix(withoutHeaders))
+                check("SessionHeader.append.roundTrip",
+                      OpenCodeSessionHeader.currentValue(in: appended) == newValue)
+            } else {
+                check("SessionHeader.append.succeeds", false)
+            }
+
+            // 子表存在但键缺失：插在子表头之后。
+            let emptySubtable = """
+            [providers."OpenCode Go"]
+            api_key = "oc_sk_test"
+            [providers."OpenCode Go".custom_headers]
+            # 还没有 session 键
+            """
+            if case .success(let inserted) = OpenCodeSessionHeader.replacingValue(in: emptySubtable, with: newValue) {
+                let lines = inserted.components(separatedBy: "\n")
+                check("SessionHeader.insert.position", lines.count > 3 && lines[3] == "x-opencode-session = \"\(newValue)\"")
+                check("SessionHeader.insert.roundTrip",
+                      OpenCodeSessionHeader.currentValue(in: inserted) == newValue)
+            } else {
+                check("SessionHeader.insert.succeeds", false)
+            }
+
+            // 单引号段名与单引号值：按同一规则识别，并保留原有引号风格。
+            let singleQuoted = """
+            [providers.'OpenCode Go']
+            api_key = 'oc_sk_test'
+            [providers.'OpenCode Go'.custom_headers]
+            x-opencode-session = '5DE874B9-054A-4015-A0F2-321432DAA7D3'
+            """
+            if case .success(let updated) = OpenCodeSessionHeader.replacingValue(in: singleQuoted, with: newValue) {
+                check("SessionHeader.singleQuote.value", updated.contains("x-opencode-session = '\(newValue)'"))
+            } else {
+                check("SessionHeader.singleQuote.succeeds", false)
+            }
+
+            // 点号键形式也能替换，不重复追加子表。
+            let dotted = """
+            [providers."OpenCode Go"]
+            custom_headers.x-opencode-session = "old"
+            """
+            if case .success(let updated) = OpenCodeSessionHeader.replacingValue(in: dotted, with: newValue) {
+                check("SessionHeader.dotted.value",
+                      updated.contains("custom_headers.x-opencode-session = \"\(newValue)\""))
+                check("SessionHeader.dotted.noAppend",
+                      !updated.contains("[providers.\"OpenCode Go\".custom_headers]"))
+            } else {
+                check("SessionHeader.dotted.succeeds", false)
+            }
+
+            // 拒绝：没有 provider 段 / 内联表 / 非字符串值。
+            check("SessionHeader.error.providerMissing",
+                  OpenCodeSessionHeader.replacingValue(in: "default_model = \"x\"\n", with: newValue)
+                  == .failure(.providerSectionMissing))
+            check("SessionHeader.error.inline",
+                  OpenCodeSessionHeader.replacingValue(
+                      in: "[providers.\"OpenCode Go\"]\ncustom_headers = { x-opencode-session = \"old\" }\n",
+                      with: newValue
+                  ) == .failure(.inlineCustomHeaders))
+            check("SessionHeader.error.unquoted",
+                  OpenCodeSessionHeader.replacingValue(
+                      in: "[providers.\"OpenCode Go\".custom_headers]\nx-opencode-session = abc\n",
+                      with: newValue
+                  ) == .failure(.unsupportedValueShape))
+
+            // CRLF 文件不引入混合换行。
+            let crlf = "[providers.\"OpenCode Go\".custom_headers]\r\nx-opencode-session = \"old\"\r\n"
+            if case .success(let updated) = OpenCodeSessionHeader.replacingValue(in: crlf, with: newValue) {
+                check("SessionHeader.crlf.value", updated.contains("x-opencode-session = \"\(newValue)\"\r\n"))
+                check("SessionHeader.crlf.noLoneLF",
+                      !updated.replacingOccurrences(of: "\r\n", with: "").contains("\n"))
+            } else {
+                check("SessionHeader.crlf.succeeds", false)
+            }
+
+            // 新值：UUID v4、大写、每次不同。
+            let v1 = OpenCodeSessionHeader.newValue()
+            let v2 = OpenCodeSessionHeader.newValue()
+            let groups = v1.split(separator: "-")
+            check("SessionHeader.newValue.uuid", UUID(uuidString: v1) != nil)
+            check("SessionHeader.newValue.v4", groups.count == 5 && groups[2].hasPrefix("4"))
+            check("SessionHeader.newValue.uppercase", v1 == v1.uppercased())
+            check("SessionHeader.newValue.unique", v1 != v2)
+
+            // 失败文案都明确「未做任何修改」。
+            let failures: [OpenCodeSessionRotator.Failure] = [
+                .configMissing, .unreadable, .edit(.providerSectionMissing), .edit(.inlineCustomHeaders),
+                .edit(.unsupportedValueShape), .concurrentlyModified, .writeFailed,
+            ]
+            check("SessionHeader.message.allSayUntouched",
+                  failures.allSatisfy { OpenCodeSessionRotator.message(for: $0).contains("未做任何修改") })
+        }
+
+        // MARK: - OpenCodeSessionRotator（临时目录端到端）
+
+        do {
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-session-rotate-\(UUID().uuidString)")
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            let file = dir.appendingPathComponent("config.toml")
+            let content = """
+            [providers."OpenCode Go"]
+            api_key = "oc_sk_test"
+
+            [providers."OpenCode Go".custom_headers]
+            x-opencode-session = "OLD-VALUE"
+            """
+            check("Rotator.seed", (try? Data(content.utf8).write(to: file)) != nil)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+            let rotator = OpenCodeSessionRotator(configPath: file)
+            switch rotator.rotate(newValue: "NEW-VALUE") {
+            case .success(let outcome):
+                check("Rotator.outcome.old", outcome.oldValue == "OLD-VALUE")
+                check("Rotator.outcome.new", outcome.newValue == "NEW-VALUE")
+                let after = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+                check("Rotator.file.written", after.contains("x-opencode-session = \"NEW-VALUE\""))
+                check("Rotator.file.current", OpenCodeSessionHeader.currentValue(in: after) == "NEW-VALUE")
+                let permissions = (try? fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue
+                check("Rotator.file.permissions", permissions == 0o600)
+                let leftovers = (try? fm.contentsOfDirectory(atPath: dir.path))?
+                    .filter { $0.contains(".tmp-") } ?? []
+                check("Rotator.file.noTempLeftover", leftovers.isEmpty)
+            case .failure:
+                check("Rotator.rotate.succeeds", false)
+            }
+
+            let missing = OpenCodeSessionRotator(configPath: dir.appendingPathComponent("nope.toml")).rotate()
+            check("Rotator.missing", missing == .failure(.configMissing))
+
+            // 缺 provider 段：错误要带得出来，文件字节不动。
+            let bad = dir.appendingPathComponent("bad.toml")
+            try? Data("default_model = \"x\"\n".utf8).write(to: bad)
+            let before = try? Data(contentsOf: bad)
+            check("Rotator.editFailure",
+                  OpenCodeSessionRotator(configPath: bad).rotate(newValue: "X")
+                  == .failure(.edit(.providerSectionMissing)))
+            check("Rotator.editFailure.untouched", (try? Data(contentsOf: bad)) == before)
+
+            try? fm.removeItem(at: dir)
+        }
+
         // MARK: - LiveBalanceSource：逐 provider 独立
 
         do {
@@ -788,7 +1189,7 @@ public enum SelfCheck {
             // 三个 provider 都在 `capture` 循环里；凭据判定 / 请求 / 解码各走各的。
             let capture = sync { await source.capture(now: now) }
             // `ProviderID.supported` 每个都有键：即使某个 provider 失败，事实也照记。
-            check("Source.perProvider.count", capture.perProvider.count == 3)
+            check("Source.perProvider.count", capture.perProvider.count == ProviderID.supported.count)
             check("Source.perProvider.includesOpencode", capture.perProvider.keys.contains(.opencodeGo))
             check("Source.deepseek.value", capture.capture(for: .deepseek).result?.balance == 65.92)
             check("Source.opencode.value", capture.capture(for: .opencodeGo).result?.usedPercent == 16)
@@ -1877,14 +2278,14 @@ public enum SelfCheck {
                   titles.filter { providerHeaders.contains($0) }
                   == StatusBarPresenter.orderedProviders(selected: .deepseek).map(\.displayName))
             check("Menu.order.deepseekSelected",
-                  StatusBarPresenter.orderedProviders(selected: .deepseek) == [.deepseek, .opencodeGo, .kimi])
+                  StatusBarPresenter.orderedProviders(selected: .deepseek) == ProviderID.supported)
             check("Menu.order.opencodeSelected",
-                  StatusBarPresenter.orderedProviders(selected: .opencodeGo) == [.opencodeGo, .deepseek, .kimi])
+                  StatusBarPresenter.orderedProviders(selected: .opencodeGo) == [.opencodeGo, .deepseek, .commandCode, .kimi])
             check("Menu.order.kimiSelected",
-                  StatusBarPresenter.orderedProviders(selected: .kimi) == [.kimi, .deepseek, .opencodeGo])
+                  StatusBarPresenter.orderedProviders(selected: .kimi) == [.kimi, .deepseek, .opencodeGo, .commandCode])
             // 选中值不在 `supported` 里（理论上自愈后不会出现）时退化为原序，不丢 section。
             check("Menu.order.unknownSelectionFallsBack",
-                  StatusBarPresenter.orderedProviders(selected: .unknown) == [.deepseek, .opencodeGo, .kimi])
+                  StatusBarPresenter.orderedProviders(selected: .unknown) == ProviderID.supported)
             // 渲染层同样跟着置顶：选 OpenCode Go 时它的 header 就是菜单第一项。
             check("Menu.order.opencodeSectionAtTop",
                   StatusBarPresenter.renderMenu(.init(selectedProvider: .opencodeGo), now: now)
@@ -1895,20 +2296,20 @@ public enum SelfCheck {
             check("Menu.order.othersKeepRelativeOrder",
                   StatusBarPresenter.renderMenu(.init(selectedProvider: .opencodeGo), now: now)
                       .map(\.title).filter { providerHeaders.contains($0) }
-                  == ["OpenCode Go", "DeepSeek", "Kimi"]
+                  == ["OpenCode Go", "DeepSeek", "CommandCode", "Kimi"]
                       && StatusBarPresenter.renderMenu(.init(selectedProvider: .kimi), now: now)
                       .map(\.title).filter { providerHeaders.contains($0) }
-                  == ["Kimi", "DeepSeek", "OpenCode Go"])
+                  == ["Kimi", "DeepSeek", "OpenCode Go", "CommandCode"])
             // 置顶只换位置：不分隔线打头，也没有丢 section。
             check("Menu.order.leadingSeparatorAbsent",
-                  ![.deepseek, .opencodeGo, .kimi].contains { pid in
+                  !ProviderID.supported.contains { pid in
                       StatusBarPresenter.renderMenu(.init(selectedProvider: pid), now: now)
                           .first.map { $0.title.isEmpty } ?? true
                   })
             check("Menu.order.sectionCountStable",
-                  [.deepseek, .opencodeGo, .kimi].allSatisfy { pid in
+                  ProviderID.supported.allSatisfy { pid in
                       StatusBarPresenter.renderMenu(.init(selectedProvider: pid), now: now)
-                          .map(\.title).filter { providerHeaders.contains($0) }.count == 3
+                          .map(\.title).filter { providerHeaders.contains($0) }.count == ProviderID.supported.count
                   })
             check("Menu.hasOpencodeSection", titles.contains("OpenCode Go"))
             check("Menu.hasKimi", titles.contains("Kimi"))
@@ -1920,7 +2321,7 @@ public enum SelfCheck {
             })
             check("Menu.hasAllProvidersEvenIfNothingCaptured",
                   StatusBarPresenter.renderMenu(.init()).map(\.title).filter { providerHeaders.contains($0) }
-                  == ["DeepSeek", "OpenCode Go", "Kimi"])
+                  == ProviderID.supported.map(\.displayName))
 
             // DeepSeek / Kimi 各一行余额（金额型），后者紧跟自己的 header；DeepSeek 行尾带峰谷说明。
             check("Menu.deepseek.balanceLine", titles.contains("余额 ¥65.92 · 低谷 · 半价 · 14:00 转高峰"))
@@ -1945,6 +2346,115 @@ public enum SelfCheck {
             check("Menu.opencode.resetTexts", bars.map(\.resetText) == [
                 "3h15m 后重置", "5d3h 后重置", "26d 后重置",
             ])
+
+            // CommandCode：三窗口纯百分比进度条（ADR-0019），菜单栏标题只取 5h。
+            let ccWindowsForMenu = [
+                QuotaWindow(id: "5h", label: "5h", usedPercent: 0.45, status: "ok", resetsAt: now.addingTimeInterval(4 * 3600 + 20 * 60)),
+                QuotaWindow(id: "7d", label: "7d", usedPercent: 0.18, status: "ok", resetsAt: now.addingTimeInterval(6 * 86_400 + 23 * 3600)),
+                QuotaWindow(id: "monthly", label: "月度", usedPercent: 0.09, status: "ok", resetsAt: now.addingTimeInterval(30 * 86_400 + 23 * 3600)),
+            ]
+            let ccOKForMenu = BalanceResult(
+                provider: .commandCode,
+                balance: 0.45,
+                currency: .percent,
+                usedPercent: 0.45,
+                quotaWindows: ccWindowsForMenu
+            )
+            let ccBars = StatusBarPresenter.valueItems(ccOKForMenu, pid: .commandCode, now: now).compactMap(\.usageBar)
+            check("Menu.commandCode.barCount", ccBars.count == 3)
+            check("Menu.commandCode.labels", ccBars.map(\.leftText) == ["5h", "7d", "月度"])
+            // 纯百分比：条尾只有 `N%`，不带任何美元金额。
+            check("Menu.commandCode.percentTexts", ccBars.map(\.percentText) == ["0%", "0%", "0%"])
+            check("Menu.commandCode.noCurrencyInRows",
+                  !ccBars.contains { $0.percentText.contains("$") })
+            check("Menu.commandCode.allOK", ccBars.allSatisfy(\.isOK))
+            check("Menu.commandCode.monthlyCountdownUsesDays", ccBars.last?.resetText == "30d23h 后重置")
+            // 菜单栏标题：5h 已用百分比（与 OpenCode Go 同形）。
+            check("Title.commandCode.percent", BalanceFormatter.statusBarText(ccOKForMenu) == "0%")
+            let ccInputs = StatusBarPresenter.Inputs(
+                selectedProvider: .commandCode,
+                balances: [.commandCode: ProviderBalanceState(provider: .commandCode, result: ccOKForMenu, capturedAt: now)]
+            )
+            check("Title.commandCode.rendered",
+                  StatusBarPresenter.renderTitle(ccInputs, now: now).string.hasSuffix("0%"))
+
+            // 无重置时间（`subscriptions` 失败）→ 照常画条，只是不带倒计时。
+            let ccNoReset = BalanceResult(
+                provider: .commandCode,
+                balance: 0.45,
+                currency: .percent,
+                usedPercent: 0.45,
+                quotaWindows: [
+                    QuotaWindow(id: "5h", label: "5h", usedPercent: 0.45, status: "ok", resetsAt: nil),
+                    QuotaWindow(id: "7d", label: "7d", usedPercent: 0.18, status: "ok", resetsAt: now.addingTimeInterval(86_400)),
+                    QuotaWindow(id: "monthly", label: "月度", usedPercent: 0.09, status: "ok", resetsAt: nil),
+                ]
+            )
+            let ccNoResetItems = StatusBarPresenter.valueItems(ccNoReset, pid: .commandCode, now: now)
+            check("Menu.commandCode.noReset.stillBars", ccNoResetItems.compactMap(\.usageBar).count == 3)
+            check("Menu.commandCode.noReset.noCountdownTexts",
+                  ccNoResetItems.compactMap(\.usageBar).map(\.resetText) == [nil, "1d 后重置", nil])
+
+            // 缺失窗口（`usage/summary` 失败）→ 三条变两条 + 一条说明行，顺序在进度条之后。
+            let ccGap = BalanceResult(
+                provider: .commandCode,
+                balance: 0.45,
+                currency: .percent,
+                usedPercent: 0.45,
+                quotaWindows: Array(ccWindowsForMenu.prefix(2)),
+                quotaWindowGaps: [QuotaWindowGap(label: "月度", reason: "用量统计不可用")]
+            )
+            let ccGapItems = StatusBarPresenter.valueItems(ccGap, pid: .commandCode, now: now)
+            check("Menu.commandCode.gap.twoBars", ccGapItems.compactMap(\.usageBar).count == 2)
+            check("Menu.commandCode.gap.textRow", ccGapItems.last?.title == "月度 · 用量统计不可用")
+            check("Menu.commandCode.gap.textRowNotBar", ccGapItems.last?.usageBar == nil)
+            check("Menu.commandCode.gap.textRowDisabled", ccGapItems.last?.enabled == false)
+
+            // exceeded 窗口 → 条转红，并把状态串带在右侧。
+            let ccLimited = BalanceResult(
+                provider: .commandCode,
+                balance: 100,
+                currency: .percent,
+                usedPercent: 100,
+                quotaWindows: [
+                    QuotaWindow(id: "5h", label: "5h", usedPercent: 100, status: "exceeded", resetsAt: now.addingTimeInterval(3600)),
+                    QuotaWindow(id: "7d", label: "7d", usedPercent: 5, status: "ok", resetsAt: now.addingTimeInterval(86_400)),
+                ]
+            )
+            let ccLimitedItems = StatusBarPresenter.valueItems(ccLimited, pid: .commandCode, now: now)
+            check("Menu.commandCode.exceeded.redBar", ccLimitedItems[0].usageBar?.isOK == false)
+            check("Menu.commandCode.exceeded.statusInTrailing",
+                  ccLimitedItems[0].usageBar?.resetText == "exceeded · 1h0m 后重置")
+            check("Menu.commandCode.exceeded.siblingOK", ccLimitedItems[1].usageBar?.isOK == true)
+
+            // OpenCode Go 段末尾的 session 更换项（ADR-0018）：全菜单只此一处、可点、位于段末。
+            let rotationTitle = "更换 OpenCode Go session 标识"
+            check("Menu.opencode.rotationItem", titles.contains(rotationTitle))
+            check("Menu.opencode.rotationItemOnce",
+                  items.filter { $0.action == .rotateOpenCodeSession }.count == 1)
+            // 段末：从 OpenCode Go 的 header 之后数起，直到下一个 provider header 为止。
+            check("Menu.opencode.rotationItemIsLastOfSection", {
+                guard let start = items.firstIndex(where: { $0.title == "OpenCode Go" }) else { return false }
+                let tail = items[(start + 1)...]
+                let sectionEnd = tail.firstIndex { providerHeaders.contains($0.title) } ?? tail.endIndex
+                return tail[..<sectionEnd].last(where: { !$0.title.isEmpty })?.action == .rotateOpenCodeSession
+            }())
+            check("Menu.opencode.rotationItemEnabled",
+                  items.first { $0.action == .rotateOpenCodeSession }?.enabled == true)
+            check("Menu.opencode.rotationNoSuffixWhenNeverRotated",
+                  !titles.contains { $0.hasPrefix(rotationTitle + " · 上次更换") })
+            let rotatedAt = shanghai(2026, 12, 7, 9, 44)
+            check("Menu.opencode.rotationSuffixFormat",
+                  StatusBarPresenter.sessionRotationSuffix(
+                      rotatedAt, timeZone: TimeZone(identifier: "Asia/Shanghai")!
+                  ) == " · 上次更换 12-07 09:44")
+            check("Menu.opencode.rotationSuffixInMenu",
+                  StatusBarPresenter.renderMenu(
+                      .init(selectedProvider: .opencodeGo, lastOpenCodeSessionRotation: rotatedAt), now: now
+                  ).map(\.title).contains { $0.hasPrefix(rotationTitle + " · 上次更换 ") })
+            check("Menu.opencode.rotationItemStillOnceWhenSelected",
+                  StatusBarPresenter.renderMenu(.init(selectedProvider: .opencodeGo), now: now)
+                      .filter { $0.action == .rotateOpenCodeSession }.count == 1)
 
             // 用量：只有一份合并块，位于**全部** provider section 之后、「菜单栏显示」之前。
             // 第一行是今日 token / 请求；第二行是最近 N 次性能（样本不足 10 次时写实际数）。
@@ -2068,12 +2578,21 @@ public enum SelfCheck {
             check("Menu.bar.normalRowsShareFloor", normalTrailings.allSatisfy { $0 == UsageBarMenuItemView.minTrailingRegionWidth })
 
             // 失败状态：每个 provider 自己的中文文案出现在自己的 section 里；两者互不牵连。
+            let ccWindows = [
+                QuotaWindow(id: "5h", label: "5h", usedPercent: 0.5, status: "ok", resetsAt: now.addingTimeInterval(3600)),
+                QuotaWindow(id: "7d", label: "7d", usedPercent: 0.2, status: "ok", resetsAt: now.addingTimeInterval(86_400)),
+                QuotaWindow(id: "monthly", label: "月度", usedPercent: 0.1, status: "ok", resetsAt: now.addingTimeInterval(30 * 86_400)),
+            ]
+            let ccOK = BalanceResult(
+                provider: .commandCode, balance: 0.5, currency: .percent, usedPercent: 0.5, quotaWindows: ccWindows
+            )
             let mixed = StatusBarPresenter.renderMenu(
                 .init(
                     selectedProvider: .kimi,
                     balances: [
                         .deepseek: ProviderBalanceState(provider: .deepseek, result: dsOK),
                         .opencodeGo: ProviderBalanceState(provider: .opencodeGo, result: ocOK),
+                        .commandCode: ProviderBalanceState(provider: .commandCode, result: ccOK),
                         .kimi: ProviderBalanceState(provider: .kimi, failure: .credentialSection("services.moonshot_search 的 api_key 为空")),
                     ],
                     daily: daily
@@ -2114,22 +2633,22 @@ public enum SelfCheck {
                 return finish(&failures)
             }
             check("Menu.menuBarSelection.exists", true)
-            check("Menu.menuBarSelection.count", displaySub.count == 4)
+            check("Menu.menuBarSelection.count", displaySub.count == ProviderID.supported.count + 1)
             check("Menu.menuBarSelection.titles",
-                  displaySub.map(\.title) == ["自动（跟随默认模型）", "DeepSeek ✓", "OpenCode Go", "Kimi"])
+                  displaySub.map(\.title) == ["自动（跟随默认模型）", "DeepSeek ✓", "OpenCode Go", "CommandCode", "Kimi"])
             check("Menu.menuBarSelection.actions",
                   displaySub.first?.action == .selectAuto && displaySub.dropFirst().allSatisfy { $0.action == .selectProvider })
             check("Menu.menuBarSelection.represented",
-                  displaySub.map(\.representedProvider) == [nil, "deepseek", "opencode-go", "kimi"])
+                  displaySub.map(\.representedProvider) == [nil, "deepseek", "opencode-go", "command-code", "kimi"])
             // 选中 OpenCode Go 时 ✓ 跟着走到它自己。
             let ocSelectedItems = StatusBarPresenter.renderMenu(.init(selectedProvider: .opencodeGo), now: now)
             let ocDisplaySub = ocSelectedItems.first { $0.title == "菜单栏显示" }?.submenu
             check("Menu.menuBarSelection.checkMovesToOpencode",
-                  ocDisplaySub?.map(\.title) == ["自动（跟随默认模型）", "DeepSeek", "OpenCode Go ✓", "Kimi"])
+                  ocDisplaySub?.map(\.title) == ["自动（跟随默认模型）", "DeepSeek", "OpenCode Go ✓", "CommandCode", "Kimi"])
             let kimiSelectedItems = StatusBarPresenter.renderMenu(.init(selectedProvider: .kimi), now: now)
             let kimiDisplaySub = kimiSelectedItems.first { $0.title == "菜单栏显示" }?.submenu
             check("Menu.menuBarSelection.checkMovesToKimi",
-                  kimiDisplaySub?.map(\.title) == ["自动（跟随默认模型）", "DeepSeek", "OpenCode Go", "Kimi ✓"])
+                  kimiDisplaySub?.map(\.title) == ["自动（跟随默认模型）", "DeepSeek", "OpenCode Go", "CommandCode", "Kimi ✓"])
 
             // 自动模式：只有「自动」带 ✓，三个 provider 都不带；解析失败时把原因拼进自动项。
             let autoItems = StatusBarPresenter.renderMenu(
@@ -2159,7 +2678,7 @@ public enum SelfCheck {
             check("Menu.menuBarSelection.autoUnresolvedOrder",
                   StatusBarPresenter.renderMenu(
                       .init(selectedProvider: .unknown, autoEnabled: true, autoFailure: .missingDefaultModel), now: now
-                  ).map(\.title).filter { providerHeaders.contains($0) } == ["DeepSeek", "OpenCode Go", "Kimi"])
+                  ).map(\.title).filter { providerHeaders.contains($0) } == ProviderID.supported.map(\.displayName))
 
             // Caffeinate 子菜单 + 倒计时行 + 取消守护。
             let caffSub = items.first { $0.title == "阻止系统休眠" }?.submenu
@@ -2635,7 +3154,7 @@ public enum SelfCheck {
                 groups: [], orphanEventJournals: [], fileHistoryZombieIds: [],
                 totalSessionCount: 0, totalBytes: 0, oldestAgeDays: 0,
                 deletionCount: 0, reclaimableBytes: 0,
-                workspaceCatalogIssue: "workspaces.json 无法解析"
+                workspaceCatalogIssue: "projects.json 无法解析"
             )
             check("Cleanup.preview.catalogIssue",
                   CleanupPresenter.previewContent(plan: issuePlan, policy: policy, now: now, desktopRunning: false)
@@ -2728,20 +3247,20 @@ public enum SelfCheck {
                       && done.info.contains("空账本 1 个"))
             check("Cleanup.completion.skippedWorkspace",
                   done.info.contains("1 个工作区因仍有 session 未移除"))
-            check("Cleanup.completion.restartHint",
-                  done.info.contains("重启 Kimi Code 后才会刷新"))
+            check("Cleanup.completion.refreshHint",
+                  done.info.contains("通常会随 projects.json 自动刷新"))
             check("Cleanup.completion.singleButton", done.confirmable == false && done.detail == nil)
 
             let workspaceSkippedOutcome = CleanupOutcome(
                 deletedSessionCount: 1, deletedEventJournalCount: 0, reclaimedBytes: 1024,
                 fileHistoryIdsRemoved: 0, indexRecordsRemoved: 0, failures: [],
-                workspaceActionsSkipped: true, workspaceCatalogIssue: "workspaces.json 无法解析"
+                workspaceActionsSkipped: true, workspaceCatalogIssue: "projects.json 无法解析"
             )
             let workspaceSkippedContent = CleanupPresenter.completionContent(workspaceSkippedOutcome)
             check("Cleanup.completion.workspaceSkip",
                   workspaceSkippedContent.info.contains("本次不会移除空工作区"))
             check("Cleanup.completion.workspaceIssue",
-                  workspaceSkippedContent.info.contains("工作区注册表未改动：workspaces.json 无法解析"))
+                  workspaceSkippedContent.info.contains("工作区注册表未改动：projects.json 无法解析"))
 
             let failed = CleanupOutcome(
                 deletedSessionCount: 1, deletedEventJournalCount: 0, reclaimedBytes: 1024,
@@ -2880,9 +3399,10 @@ public enum SelfCheck {
                 if let createdAt { parts.append("\"createdAt\":\(createdAt)") }
                 return "{" + parts.joined(separator: ",") + "}"
             }
-            func backups(_ root: URL) -> [String] {
-                ((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
-                    .filter { $0.hasPrefix("session_index.jsonl.bak-") }
+            /// 清理不再留备份：整棵树里不该出现任何 `.bak-` 文件。
+            func anyBackupFiles(_ root: URL) -> [String] {
+                guard let enumerator = fm.enumerator(atPath: root.path) else { return [] }
+                return enumerator.compactMap { $0 as? String }.filter { $0.contains(".bak-") }
             }
 
             let nowMs = Int64(now.timeIntervalSince1970 * 1000)
@@ -2961,13 +3481,15 @@ public enum SelfCheck {
                 write(root, "server/events/session_zzzz9999.jsonl", "{}\n")
                 write(root, "server/events/notes.txt", "keep me\n")
 
-                // D7：这些一律不许改；workspaces.json 在没有空工作区时只读不写。
+                // D7：这些一律不许改；projects.json 在没有空工作区时只读不写。
                 let untouched = [
                     "server/instances/01M38.json", "server.token", "mcp.json", "search-index/seg",
-                    "workspaces.json", "config.toml", "workspace-trust/wd_x",
+                    "config.toml", "workspace-trust/wd_x",
                     "sessions/.index-cache/foo", "sessions/.index-dirty/foo",
                 ]
                 for rel in untouched { write(root, rel, "do not touch\n") }
+                let emptyCatalog = "{\"schema_version\":2,\"projects\":{},\"deleted_project_ids\":[]}"
+                write(root, "projects.json", emptyCatalog)
 
                 let deadIndex = "{\"sessionId\":\"session_aaaa1111\",\"sessionDir\":\"\(root.path)/\(alpha)/session_aaaa1111\"}"
                 let liveIndex = "{\"sessionId\":\"session_cccc3333\",\"sessionDir\":\"\(root.path)/\(alpha)/session_cccc3333\",\"workDir\":\"\(alphaCwd)\"}"
@@ -3045,13 +3567,7 @@ public enum SelfCheck {
                     check("Cleanup.e2e.indexKeptNonAbsoluteDir",
                           readText(root, "session_index.jsonl")?.contains(relativeDir) == true
                               && readText(root, "session_index.jsonl")?.contains(nullDir) == true)
-                    check("Cleanup.e2e.indexBackupCount", backups(root).count == 1)
-                    check("Cleanup.e2e.indexBackupNotFixedName", backups(root).first != "session_index.jsonl.bak")
-                    check("Cleanup.e2e.indexBackupTimestamp",
-                          backups(root).first.map { $0.count == "session_index.jsonl.bak-".count + 14 } == true)
-                    let backupName = backups(root).first
-                    check("Cleanup.e2e.indexBackupContent",
-                          backupName.map { readText(root, $0) == originalIndex } == true)
+                    check("Cleanup.e2e.noBackup", anyBackupFiles(root).isEmpty)
                     check("Cleanup.e2e.indexTmpRemoved", !exists(root, "session_index.jsonl.tmp"))
 
                     // 账本：僵尸条目摘掉（含本次删掉的 aaaa）；坏文件原样不动。
@@ -3065,10 +3581,12 @@ public enum SelfCheck {
                     // D7 清单：全部原封不动。
                     let untouchedSurvivors = untouched.filter { exists(root, $0) }
                     check("Cleanup.e2e.forbiddenUntouched", untouchedSurvivors.count == untouched.count)
+                    check("Cleanup.e2e.projectsCatalogUntouched",
+                          readText(root, "projects.json") == emptyCatalog)
                 }
             }
 
-            // 空工作区：keepCount 0 + workspaces.json 注销 + 空 bucket / 空账本清理。
+            // 空工作区：keepCount 0 + projects.json 注销 + 空 bucket / 空账本清理。
             do {
                 let keepBucket = "wd_keep_111111111111"
                 let emptyBucket = "wd_empty_222222222222"
@@ -3093,18 +3611,20 @@ public enum SelfCheck {
 
                 let catalog = """
                 {
-                  "version": 1,
-                  "workspaces": {
-                    "\(keepBucket)": {"root": "/w/keep", "name": "keep", "created_at": "a", "last_opened_at": "b"},
-                    "\(emptyBucket)": {"root": "\(emptyRoot.path)", "name": "empty", "created_at": "a", "last_opened_at": "b"},
-                    "\(aliasBucket)": {"root": "\(emptyRoot.path)/", "name": "empty-alias", "created_at": "a", "last_opened_at": "b"},
-                    "\(goneBucket)": {"root": "\(goneRoot.path)", "name": "gone", "created_at": "a", "last_opened_at": "b"}
+                  "schema_version": 2,
+                  "projects": {
+                    "\(keepBucket)": {"root": "/w/keep", "name": "keep", "kind": "managed", "created_at": "a", "last_opened_at": "b"},
+                    "\(emptyBucket)": {"root": "\(emptyRoot.path)", "name": "empty", "kind": "managed", "created_at": "a", "last_opened_at": "b"},
+                    "\(aliasBucket)": {"root": "\(emptyRoot.path)/", "name": "empty-alias", "kind": "implicit", "created_at": "a", "last_opened_at": "b"},
+                    "\(goneBucket)": {"root": "\(goneRoot.path)", "name": "gone", "kind": "implicit", "created_at": "a", "last_opened_at": "b"}
                   },
-                  "deleted_workspace_ids": ["\(tombBucket)"],
+                  "deleted_project_ids": ["\(tombBucket)"],
+                  "idempotency_keys": {"key-1": "\(keepBucket)"},
+                  "migration": {"source_file": "workspaces.json", "source_version": 1, "migrated_at": "m"},
                   "extra_field": 42
                 }
                 """
-                write(root, "workspaces.json", catalog)
+                write(root, "projects.json", catalog)
 
                 // index 里给 emptyRoot 一个额外的 alias bucket（目录不存在）：注销时应一起写墓碑。
                 let aliasIndex = "{\"sessionId\":\"session_x\",\"sessionDir\":\"\(root.path)/sessions/\(indexOnlyBucket)/session_x\",\"workDir\":\"\(emptyRoot.path)\"}"
@@ -3144,7 +3664,7 @@ public enum SelfCheck {
                     check("Cleanup.ws.skipSessionsDeleted", skipped.deletedSessionCount == 1)
                     check("Cleanup.ws.skipFlag", skipped.workspaceActionsSkipped)
                     check("Cleanup.ws.skipNoRemoval", skipped.removedWorkspaceCount == 0)
-                    check("Cleanup.ws.skipCatalogUntouched", readText(root, "workspaces.json") == catalog)
+                    check("Cleanup.ws.skipCatalogUntouched", readText(root, "projects.json") == catalog)
                     check("Cleanup.ws.skipBucketKept", exists(root, "sessions/\(emptyBucket)"))
 
                     // 第二次允许工作区动作：按当前磁盘状态重新读取、重新校验后执行。
@@ -3156,27 +3676,31 @@ public enum SelfCheck {
                     check("Cleanup.ws.applyNoSkip", outcome.skippedWorkspaceCount == 0)
                     check("Cleanup.ws.applyIssueNil", outcome.workspaceCatalogIssue == nil)
 
-                    let data = try? Data(contentsOf: root.appendingPathComponent("workspaces.json"))
+                    let data = try? Data(contentsOf: root.appendingPathComponent("projects.json"))
                     let json = data.flatMap {
                         (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
                     }
-                    let workspaces = json?["workspaces"] as? [String: Any]
-                    let tombstones = json?["deleted_workspace_ids"] as? [String]
-                    check("Cleanup.ws.registryKept", Set((workspaces ?? [:]).keys) == [keepBucket])
+                    let projects = json?["projects"] as? [String: Any]
+                    let tombstones = json?["deleted_project_ids"] as? [String]
+                    let migration = json?["migration"] as? [String: Any]
+                    let idempotency = json?["idempotency_keys"] as? [String: String]
+                    check("Cleanup.ws.registryKept", Set((projects ?? [:]).keys) == [keepBucket])
                     check("Cleanup.ws.registryTombstones",
                           Set(tombstones ?? []) == [emptyBucket, aliasBucket, goneBucket, tombBucket, indexOnlyBucket])
                     check("Cleanup.ws.registryPreserved",
-                          (json?["version"] as? Int) == 1 && (json?["extra_field"] as? Int) == 42)
-                    check("Cleanup.ws.backup",
-                          ((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
-                              .contains { $0.hasPrefix("workspaces.json.bak-") })
+                          (json?["schema_version"] as? Int) == 2 && (json?["extra_field"] as? Int) == 42)
+                    check("Cleanup.ws.migrationPreserved",
+                          (migration?["source_file"] as? String) == "workspaces.json"
+                              && (migration?["migrated_at"] as? String) == "m")
+                    check("Cleanup.ws.idempotencyPreserved", idempotency?["key-1"] == keepBucket)
+                    check("Cleanup.ws.noBackup", anyBackupFiles(root).isEmpty)
                     check("Cleanup.ws.emptyBucketGone", !exists(root, "sessions/\(emptyBucket)"))
                     check("Cleanup.ws.tombBucketGone", !exists(root, "sessions/\(tombBucket)"))
                     check("Cleanup.ws.keepBucketKept", exists(root, "sessions/\(keepBucket)/session_keep0001"))
                     check("Cleanup.ws.emptyLedgerGone", !exists(root, "file-history/\(emptyBucket)"))
                     check("Cleanup.ws.tombLedgerGone", !exists(root, "file-history/\(tombBucket)"))
                     check("Cleanup.ws.keepLedgerKept", exists(root, "file-history/\(keepBucket)"))
-                    check("Cleanup.ws.tmpRemoved", !exists(root, "workspaces.json.tmp"))
+                    check("Cleanup.ws.tmpRemoved", !exists(root, "projects.json.tmp"))
                 }
             }
 
@@ -3184,8 +3708,8 @@ public enum SelfCheck {
             do {
                 let bucket = "wd_again_111111111111"
                 let root = makeRoot("wsrevalidate")
-                let original = "{\"version\":1,\"workspaces\":{\"\(bucket)\":{\"root\":\"/w/again\",\"name\":\"again\",\"created_at\":\"a\",\"last_opened_at\":\"b\"}},\"deleted_workspace_ids\":[]}"
-                write(root, "workspaces.json", original)
+                let original = "{\"schema_version\":2,\"projects\":{\"\(bucket)\":{\"root\":\"/w/again\",\"name\":\"again\",\"kind\":\"implicit\",\"created_at\":\"a\",\"last_opened_at\":\"b\"}},\"deleted_project_ids\":[]}"
+                write(root, "projects.json", original)
                 try? fm.createDirectory(at: root.appendingPathComponent("sessions"), withIntermediateDirectories: true)
 
                 let cleanup = SessionCleanup(kimiCodeHome: root)
@@ -3203,15 +3727,15 @@ public enum SelfCheck {
                     check("Cleanup.ws.revalidate.skipped", outcome.skippedWorkspaceCount == 1)
                     check("Cleanup.ws.revalidate.notRemoved", outcome.removedWorkspaceCount == 0)
                     check("Cleanup.ws.revalidate.catalogUntouched",
-                          readText(root, "workspaces.json") == original)
+                          readText(root, "projects.json") == original)
                     check("Cleanup.ws.revalidate.bucketKept", exists(root, "sessions/\(bucket)"))
                 }
             }
 
-            // workspaces.json 损坏：扫描只报 issue，apply 不覆盖文件。
+            // projects.json 损坏：扫描只报 issue，apply 不覆盖文件。
             do {
                 let root = makeRoot("wsbad")
-                write(root, "workspaces.json", "{not json")
+                write(root, "projects.json", "{not json")
                 try? fm.createDirectory(at: root.appendingPathComponent("sessions"), withIntermediateDirectories: true)
 
                 let cleanup = SessionCleanup(kimiCodeHome: root)
@@ -3223,10 +3747,109 @@ public enum SelfCheck {
                 if let plan {
                     let outcome = sync { await cleanup.apply(plan: plan, now: now) }
                     check("Cleanup.ws.badCatalog.outcomeIssue", outcome.workspaceCatalogIssue != nil)
-                    check("Cleanup.ws.badCatalog.untouched", readText(root, "workspaces.json") == "{not json")
-                    check("Cleanup.ws.badCatalog.noBackup",
-                          !((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
-                              .contains { $0.hasPrefix("workspaces.json.bak-") })
+                    check("Cleanup.ws.badCatalog.untouched", readText(root, "projects.json") == "{not json")
+                    check("Cleanup.ws.badCatalog.noBackup", anyBackupFiles(root).isEmpty)
+                }
+            }
+
+            // projects.json 的 schema_version 高于支持版本：整轮跳过，文件原样保留。
+            do {
+                let root = makeRoot("wsfuture")
+                let bucket = "wm_future_111111111111"
+                let original = "{\"schema_version\":3,\"projects\":{\"\(bucket)\":{\"root\":\"/w/future\",\"name\":\"future\",\"kind\":\"managed\",\"created_at\":\"a\",\"last_opened_at\":\"b\"}},\"deleted_project_ids\":[]}"
+                write(root, "projects.json", original)
+                try? fm.createDirectory(at: root.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let plan = syncResult {
+                    try await cleanup.scan(now: now, policy: RetentionPolicy(keepCount: 0, retentionDays: 0))
+                }.value
+                check("Cleanup.ws.futureSchema.issue",
+                      plan?.workspaceCatalogIssue?.contains("不是支持的 2") == true)
+                check("Cleanup.ws.futureSchema.noRemoval", plan?.workspaceRemovalCount == 0)
+                if let plan {
+                    let outcome = sync { await cleanup.apply(plan: plan, now: now) }
+                    check("Cleanup.ws.futureSchema.outcomeIssue", outcome.workspaceCatalogIssue != nil)
+                    check("Cleanup.ws.futureSchema.untouched", readText(root, "projects.json") == original)
+                }
+
+                // deleted_project_ids 形状不对同样只报 issue，不尝试写入。
+                let malformed = "{\"schema_version\":2,\"projects\":{},\"deleted_project_ids\":\"oops\"}"
+                write(root, "projects.json", malformed)
+                let badPlan = syncResult {
+                    try await cleanup.scan(now: now, policy: RetentionPolicy(keepCount: 0, retentionDays: 0))
+                }.value
+                check("Cleanup.ws.badTombstones.issue", badPlan?.workspaceCatalogIssue != nil)
+                check("Cleanup.ws.badTombstones.untouched", readText(root, "projects.json") == malformed)
+
+                // schema v1 没有定义过 projects 形状：不猜语义，整轮跳过。
+                let legacyShape = "{\"schema_version\":1,\"projects\":{},\"deleted_project_ids\":[]}"
+                write(root, "projects.json", legacyShape)
+                let legacyPlan = syncResult {
+                    try await cleanup.scan(now: now, policy: RetentionPolicy(keepCount: 0, retentionDays: 0))
+                }.value
+                check("Cleanup.ws.schemaV1.issue", legacyPlan?.workspaceCatalogIssue != nil)
+                check("Cleanup.ws.schemaV1.untouched", readText(root, "projects.json") == legacyShape)
+            }
+
+            // additional_dirs 里仍有 session 时不得判空：宁可少删，也不误注销项目。
+            do {
+                let root = makeRoot("wsadditional")
+                let project = "wm_empty_111111111111"
+                let extraBucket = "wd_extra_222222222222"
+                let extraDir = root.appendingPathComponent("extra", isDirectory: true)
+                let original = """
+                {"schema_version":2,"projects":{"\(project)":{"root":"/w/primary","name":"empty","kind":"managed","created_at":"a","last_opened_at":"b","additional_dirs":["\(extraDir.path)"]}},"deleted_project_ids":[]}
+                """
+                write(root, "projects.json", original)
+                write(root, "sessions/\(extraBucket)/session_live0/state.json",
+                      state(cwd: extraDir.path, updatedAt: nowMs - 60_000))
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let plan = syncResult {
+                    try await cleanup.scan(now: now, policy: RetentionPolicy(keepCount: 1, retentionDays: 7))
+                }.value
+                check("Cleanup.ws.additionalDirs.notRemoved", plan?.workspaceRemovalCount == 0)
+                check("Cleanup.ws.additionalDirs.sessionKept", plan?.deletionCount == 0)
+                if let plan {
+                    _ = sync { await cleanup.apply(plan: plan, now: now) }
+                    check("Cleanup.ws.additionalDirs.untouched", readText(root, "projects.json") == original)
+                    check("Cleanup.ws.additionalDirs.noBackup", anyBackupFiles(root).isEmpty)
+                }
+            }
+
+            // additional_dirs 全空：项目照常注销，但附加目录的 bucket id 不得进墓碑。
+            do {
+                let root = makeRoot("wsextraempty")
+                let project = "wm_empty_111111111111"
+                let extraBucket = "wd_extra_222222222222"
+                let extraDir = root.appendingPathComponent("extra", isDirectory: true)
+                let original = """
+                {"schema_version":2,"projects":{"\(project)":{"root":"/w/primary","name":"empty","kind":"managed","created_at":"a","last_opened_at":"b","additional_dirs":["\(extraDir.path)"]}},"deleted_project_ids":[]}
+                """
+                write(root, "projects.json", original)
+                try? fm.createDirectory(at: root.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+                // 附加目录在 index 里留有 bucket（目录已不存在）：它只该影响判空，不该被墓碑。
+                let indexLine = "{\"sessionId\":\"session_x\",\"sessionDir\":\"\(root.path)/sessions/\(extraBucket)/session_x\",\"workDir\":\"\(extraDir.path)\"}"
+                write(root, "session_index.jsonl", indexLine + "\n")
+
+                let cleanup = SessionCleanup(kimiCodeHome: root)
+                let plan = syncResult {
+                    try await cleanup.scan(now: now, policy: RetentionPolicy(keepCount: 0, retentionDays: 0))
+                }.value
+                check("Cleanup.ws.extraEmpty.removed", plan?.workspaceRemovalCount == 1)
+                check("Cleanup.ws.extraEmpty.aliasExcludesAdditional",
+                      plan?.workspaceRemovals.first?.aliasIds.contains(extraBucket) == false)
+                if let plan {
+                    let outcome = sync { await cleanup.apply(plan: plan, now: now) }
+                    let data = try? Data(contentsOf: root.appendingPathComponent("projects.json"))
+                    let json = data.flatMap {
+                        (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
+                    }
+                    let tombstones = json?["deleted_project_ids"] as? [String] ?? []
+                    check("Cleanup.ws.extraEmpty.tombstoned", tombstones == [project])
+                    check("Cleanup.ws.extraEmpty.additionalNotTombstoned", !tombstones.contains(extraBucket))
+                    check("Cleanup.ws.extraEmpty.applied", outcome.removedWorkspaceCount == 1)
                 }
             }
 
@@ -3257,7 +3880,7 @@ public enum SelfCheck {
                               && outcome.reclaimedBytes == 0 && outcome.indexRecordsRemoved == 0
                               && outcome.fileHistoryIdsRemoved == 0 && outcome.failures.isEmpty)
                     check("Cleanup.noChange.indexUntouched", readText(root, "session_index.jsonl") == indexText)
-                    check("Cleanup.noChange.noBackup", backups(root).isEmpty)
+                    check("Cleanup.noChange.noBackup", anyBackupFiles(root).isEmpty)
                     check("Cleanup.noChange.ledgerUntouched", readText(root, "file-history/\(bucket)") == ledgerText)
                     check("Cleanup.noChange.keptSession", exists(root, "sessions/\(bucket)/session_live1"))
                     check("Cleanup.noChange.keptJournal", exists(root, "server/events/session_live1.jsonl"))
@@ -3300,7 +3923,7 @@ public enum SelfCheck {
                 let originalAttachmentIndex = "{\"version\":1,\"extra_field\":\"keep\",\"files\":["
                     + indexFiles.joined(separator: ",") + "]}"
                 write(root, "file/index.json", originalAttachmentIndex)
-                write(root, "workspaces.json", "{\"version\":1,\"workspaces\":{},\"deleted_workspace_ids\":[]}")
+                write(root, "projects.json", "{\"schema_version\":2,\"projects\":{},\"deleted_project_ids\":[]}")
 
                 let cleanup = SessionCleanup(kimiCodeHome: root)
                 let policy = RetentionPolicy(keepCount: 1, retentionDays: 7)
@@ -3347,9 +3970,7 @@ public enum SelfCheck {
                           Set(remaining ?? []) == [recentRef, fresh])
                     check("Cleanup.att.indexPreserved",
                           (indexJSON?["version"] as? Int) == 1 && (indexJSON?["extra_field"] as? String) == "keep")
-                    check("Cleanup.att.indexBackup",
-                          ((try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("file").path)) ?? [])
-                              .contains { $0.hasPrefix("index.json.bak-") })
+                    check("Cleanup.att.noBackup", anyBackupFiles(root).isEmpty)
                     check("Cleanup.att.indexTmpRemoved", !exists(root, "file/index.json.tmp"))
                 }
             }
@@ -3557,8 +4178,35 @@ public enum SelfCheck {
             check("Logo.baseName.unknownNil", LogoCatalog.assetBaseName(for: .unknown) == nil)
             check("Logo.image.unknownNil", LogoCatalog.image(for: .unknown) == nil)
             // 每个受支持 provider 都必须有落地 logo（含 Kimi）—— 缺一个就会在菜单栏退化成纯文字。
+            // 每个受支持 provider 都必须有落地 logo —— 缺一个就会在菜单栏退化成纯文字。
             check("Logo.baseName.allSupported",
                   ProviderID.supported.allSatisfy { LogoCatalog.assetBaseName(for: $0) != nil })
+            // CommandCode 的 logo 由 `Tools/make-provider-logo.swift` 从官方 favicon 提取白线生成。
+            check("Logo.baseName.commandCode",
+                  LogoCatalog.assetBaseName(for: .commandCode) == "provider_commandcode")
+            // CommandCode 的 logo 必须是「白色线条 + 透明底」：直接拷官方 favicon 会是
+            // 不透明圆角方块，template 渲染下糊成实心矩形。
+            let logoPath = FileManager.default.currentDirectoryPath + "/Resources/provider_commandcode@2x.png"
+            if let img = NSImage(contentsOfFile: logoPath),
+               let rep = NSBitmapImageRep(data: img.tiffRepresentation!) {
+                check("Logo.commandCode.size", rep.pixelsWide == 32 && rep.pixelsHigh == 32)
+                // 四角必须透明（没有底色方块）。
+                let corners = [(0, 0), (31, 0), (0, 31), (31, 31)]
+                check("Logo.commandCode.cornersTransparent",
+                      corners.allSatisfy { rep.colorAt(x: $0.0, y: $0.1)?.alphaComponent ?? 1 < 0.1 })
+                var opaquePixels = 0
+                for y in 0..<rep.pixelsHigh {
+                    for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 {
+                        opaquePixels += 1
+                    }
+                }
+                // 线条应占约三成面积：太少 = 提取失败，太多 = 底色没去掉。
+                let ratio = Double(opaquePixels) / Double(rep.pixelsWide * rep.pixelsHigh)
+                check("Logo.commandCode.strokeRatio", ratio > 0.15 && ratio < 0.55)
+            } else {
+                check("Logo.commandCode.loadable", false)
+            }
+
             // 无 Resources 的裸二进制（swift run）下不应崩，且未知 provider 仍为 nil。
             let availability = LogoCatalog.debugAssertsAvailable(bundle: .main)
             check("Logo.debugAsserts.keys", Set(availability.keys) == Set(ProviderID.allCases.map { String(describing: $0) }))

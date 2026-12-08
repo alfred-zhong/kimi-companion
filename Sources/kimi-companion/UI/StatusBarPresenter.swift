@@ -27,6 +27,8 @@ public enum StatusBarPresenter {
         public let autoEnabled: Bool
         /// 自动解析失败的原因；只在自动模式下参与子菜单文案。
         public let autoFailure: MenuBarAutoFailure?
+        /// 上一次「更换 OpenCode Go session 标识」的时间（ADR-0018）；nil 表示从未换过。
+        public let lastOpenCodeSessionRotation: Date?
 
         public init(
             configMissing: Bool = false,
@@ -36,7 +38,8 @@ public enum StatusBarPresenter {
             lastDailyError: String? = nil,
             caffeinateSession: CaffeinateSession? = nil,
             autoEnabled: Bool = false,
-            autoFailure: MenuBarAutoFailure? = nil
+            autoFailure: MenuBarAutoFailure? = nil,
+            lastOpenCodeSessionRotation: Date? = nil
         ) {
             self.configMissing = configMissing
             self.selectedProvider = selectedProvider
@@ -46,6 +49,7 @@ public enum StatusBarPresenter {
             self.caffeinateSession = caffeinateSession
             self.autoEnabled = autoEnabled
             self.autoFailure = autoFailure
+            self.lastOpenCodeSessionRotation = lastOpenCodeSessionRotation
         }
 
         /// 单个 provider 的状态（缺键 → 空态）。
@@ -88,6 +92,8 @@ public enum StatusBarPresenter {
             case showSettings
             /// 「清理 session 文件…」：扫描 → 预览 → 确认后删除。
             case cleanupSessions
+            /// 「更换 OpenCode Go session 标识」：只改 config.toml 的一个 header 值（ADR-0018）。
+            case rotateOpenCodeSession
             /// 「菜单栏显示 ▸」里选中某个 provider。
             case selectProvider
             /// 「菜单栏显示 ▸」里选中「自动」（跟随 `default_model`，ADR-0013）。
@@ -306,6 +312,7 @@ public enum StatusBarPresenter {
     /// ──────
     /// OpenCode Go
     ///   5h / 7d / 月度 进度条
+    ///   更换 OpenCode Go session 标识（ADR-0018）
     /// ──────
     /// Kimi
     ///   余额 ¥49.59 [⚠]
@@ -384,6 +391,7 @@ public enum StatusBarPresenter {
 
     /// 单个 provider 的 section：header（只有 provider 名，不带模型名）+ 余额 / 配额行。
     /// 用量行不在这里 —— 用量是全局合并的一份，见 `usageItems`。
+    /// 唯一例外：OpenCode Go 段末尾的「更换 OpenCode Go session 标识」（ADR-0018）。
     private static func providerSection(_ pid: ProviderID, _ inputs: Inputs, now: Date) -> [MenuItemSpec] {
         var items: [MenuItemSpec] = [MenuItemSpec(title: pid.displayName, enabled: false)]
         let state = inputs.balance(for: pid)
@@ -403,7 +411,24 @@ public enum StatusBarPresenter {
             ))
         }
 
+        if pid == .opencodeGo {
+            items.append(MenuItemSpec(
+                title: "更换 OpenCode Go session 标识" + sessionRotationSuffix(inputs.lastOpenCodeSessionRotation),
+                action: .rotateOpenCodeSession
+            ))
+        }
+
         return items
+    }
+
+    /// 菜单项后缀：` · 上次更换 12-07 09:44`；从未换过不带后缀。
+    static func sessionRotationSuffix(_ date: Date?, timeZone: TimeZone = .current) -> String {
+        guard let date else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "MM-dd HH:mm"
+        return " · 上次更换 \(formatter.string(from: date))"
     }
 
     /// 合并用量块：今日 token / 请求 + 最近 10 次性能，不区分 provider / model。
@@ -459,8 +484,15 @@ public enum StatusBarPresenter {
                 // 无窗口明细（不应发生）：回退纯文本用量行。
                 return [MenuItemSpec(title: percentFallbackRow(result), enabled: false)]
             }
-            return windows.map { windowItem($0, now: now) }
+            // 结构上应有、这次拿不到的窗口跟在进度条之后：静默少一行会被读成「额度已用完」。
+            // 只有 `CommandCode` 会产生 gap（ADR-0019）。
+            return windows.map { windowItem($0, now: now) } + result.quotaWindowGaps.map { gapItem($0) }
         }
+    }
+
+    /// 缺失窗口的说明行：`月度 · 用量统计不可用`。与同一 section 里的其它说明行一样不可点。
+    private static func gapItem(_ gap: QuotaWindowGap) -> MenuItemSpec {
+        MenuItemSpec(title: "\(gap.label) · \(gap.reason)", enabled: false)
     }
 
     private static func percentFallbackRow(_ result: BalanceResult) -> String {
@@ -472,7 +504,8 @@ public enum StatusBarPresenter {
     }
 
     private static func windowItem(_ w: QuotaWindow, now: Date) -> MenuItemSpec {
-        let remain = w.resetsAt.timeIntervalSince(now)
+        // `resetsAt` 为 nil 时只是不画倒计时（`CommandCode` 的月度窗可能拿不到账期结束时间）。
+        let remain = w.resetsAt.map { $0.timeIntervalSince(now) } ?? 0
         let countdown = remain > 0 ? "\(BalanceFormatter.formatDuration(remain)) 后重置" : nil
         // 非 "ok"：进度条转红，并把服务端**原始** status 串带在行内 ——
         // 否则用户只会看到一个无法解释的红条。

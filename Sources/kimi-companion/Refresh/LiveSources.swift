@@ -59,7 +59,7 @@ public struct LiveBalanceSource: BalanceSource {
             if let failure = KimiProvider.credentialPreflight(cfg) {
                 return ProviderCapture(failure: failure)
             }
-        case .deepseek, .opencodeGo:
+        case .deepseek, .opencodeGo, .commandCode:
             guard let entry = cfg.provider(pid.configSectionName) else {
                 return ProviderCapture(failure: .providerMissing)
             }
