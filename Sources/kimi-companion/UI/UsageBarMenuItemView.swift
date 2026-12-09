@@ -11,12 +11,14 @@ import Foundation
 /// ```
 /// - 左半部分：`5h [进度条] 16%` —— 标签右对齐定宽 40pt；百分比区定宽 40pt（容纳 `100%`），
 ///   百分比左对齐紧贴条尾，进度条长度不随百分比位数变化。
-/// - 右半部分：预留宽度按**本行文本实测**取（`trailingWidth(for:)`，无文本为 0，下限
-///   `minTrailingRegionWidth`），文本左对齐紧跟百分比之后（不右对齐：文本长短不一，右缘参差可接受），
-///   且距视图右缘留 `trailingRightMargin`(20pt) —— 比菜单自身内容缩进（分隔线 / 快捷键列停在 ~15pt）
+/// - 右半部分：预留宽度按**本行文本实测**取（`trailingReserveWidth(for:)`），文本左对齐紧跟
+///   百分比之后（不右对齐：文本长短不一，右缘参差可接受），且距视图右缘留
+///   `trailingRightMargin`(20pt) —— 比菜单自身内容缩进（分隔线 / 快捷键列停在 ~15pt）
 ///   再多留一点，避免 `xxx 后重置` 比其他菜单项更贴边。
-///   这样整行铺满视图宽度，右侧不留大块空白；三行仅在文本长度差距明显时才条长不同
-///   （下限 `4h17m 后重置` 已兜住常见形态，正常三行条长一致）。
+///   **无文本也预留下限 `minTrailingRegionWidth`**（右区留白）：否则缺重置倒计时的行
+///   （如 `CommandCode` 5h 拿不到 `resetAt`）会把空出来的宽度全灌给进度条，比其他行长一截。
+///   三行仅在文本长度差距明显时才条长不同（下限 `4h17m 后重置` 已兜住常见形态，
+///   正常三行与无文本行的条长一致）。
 /// - 进度条最短 `minBarWidth`(150pt)：视图宽度由 `init` 直接取
 ///   `minimumWidth(hasLeftLabel:trailingWidth:)`，条长因此不会缩水。
 ///
@@ -43,8 +45,8 @@ final class UsageBarMenuItemView: NSView {
     private let percentText: String
     private let resetText: String?
     private let fill: NSColor
-    /// 本行右区预留宽度：无文本 0，否则取实测文本宽与 `minTrailingRegionWidth` 的较大者。
-    private let trailingWidth: CGFloat
+    /// 本行右区预留宽度：即使无文本也取下限 `minTrailingRegionWidth`，保证条长与同段其它行一致。
+    private let trailingReserveWidth: CGFloat
 
     /// 布局常量（pt）：左边距 / 左标签定宽 / 标签-条-文本间隙 / 百分比区定宽 / 条高。
     private static let margin: CGFloat = 6
@@ -71,8 +73,8 @@ final class UsageBarMenuItemView: NSView {
         self.percentText = percentText
         self.resetText = resetText
         self.fill = Self.color(for: Self.segment(for: clamped, isOK: isOK))
-        let trailing = Self.trailingWidth(for: resetText)
-        self.trailingWidth = trailing
+        let trailing = Self.trailingReserveWidth(for: resetText)
+        self.trailingReserveWidth = trailing
         let hasLeftLabel = !(leftText?.isEmpty ?? true)
         let width = Self.minimumWidth(hasLeftLabel: hasLeftLabel, trailingWidth: trailing)
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 20))
@@ -98,14 +100,20 @@ final class UsageBarMenuItemView: NSView {
         }
     }
 
-    /// 右区预留宽度：无文本 → 0；否则取 `minTrailingRegionWidth` 与实测文本宽的较大者。
+    /// 右区文本的实测宽度：无文本 → 0（纯测量，不含预留下限）。
     static func trailingWidth(for resetText: String?) -> CGFloat {
         guard let resetText, !resetText.isEmpty else { return 0 }
         let size = NSAttributedString(
             string: resetText,
             attributes: [.font: NSFont.menuFont(ofSize: 0)]
         ).size()
-        return max(minTrailingRegionWidth, size.width.rounded(.up))
+        return size.width.rounded(.up)
+    }
+
+    /// 右区预留宽度（布局用）：有文本时取实测，无文本也占住 `minTrailingRegionWidth`。
+    /// 少算这截就让进度条吞掉差额，缺倒计时的行会明显比同段其它行长。
+    static func trailingReserveWidth(for resetText: String?) -> CGFloat {
+        max(minTrailingRegionWidth, trailingWidth(for: resetText))
     }
 
     /// 保证进度条 ≥ `minBarWidth` 所需的最小视图宽：
@@ -148,7 +156,7 @@ final class UsageBarMenuItemView: NSView {
         let barW = Self.barWidth(
             totalWidth: bounds.width,
             hasLeftLabel: leftRegionWidth > 0,
-            trailingWidth: trailingWidth
+            trailingWidth: trailingReserveWidth
         )
         if barW > 0 {
             let barY = (bounds.height - Self.barHeight) / 2
@@ -176,12 +184,12 @@ final class UsageBarMenuItemView: NSView {
         // 百分比：左对齐在定宽区内，紧贴条尾（右缘随位数参差，可接受）。
         percent.draw(at: NSPoint(x: barX + barW + Self.gap, y: (bounds.height - percentSize.height) / 2))
 
-        // 右区：状态串 / 重置倒计时，在预留区内左对齐（无内容则整行铺满）。
+        // 右区：状态串 / 重置倒计时，在预留区内左对齐（无内容则留白，预留宽度照旧）。
         if let resetText, !resetText.isEmpty {
             let trailing = NSAttributedString(string: resetText, attributes: attr)
             let size = trailing.size()
             trailing.draw(at: NSPoint(
-                x: bounds.width - Self.trailingRightMargin - trailingWidth,
+                x: bounds.width - Self.trailingRightMargin - trailingReserveWidth,
                 y: (bounds.height - size.height) / 2
             ))
         }

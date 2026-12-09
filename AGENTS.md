@@ -84,7 +84,7 @@ make clean   # rm -rf build .build
 - 事件 `tsMs < todayStartMs` 不算「今日」但仍可进小时桶（窗口可跨零点）；`hoursAgo ∉ [0, 12)` 才丢。去重键 `"\(relPath):\(lineOffset)"`，不要改样式。
 - 请求次数与 token 同一今日边界但时间戳来源不同（`step.begin.time` 发起 / `usage.record.time` 返回），跨零点调用会请求记前一天、token 记今天，**不要**引入配对逻辑。
 - 请求次数取 `context.append_loop_event` 的 `event.type == "step.begin"`，不取 `llm.request`（桌面版不写，只有 CLI 写）。含被中断尝试；同一 step 内重试（`turn.step.retrying`）不新开 `step.begin`，不计入。`step.end` 只提供性能观测。改计费口径时把 `WireLineParser` 的 `requestCount: 1` 挪到 `usage.record` 分支即可。
-- 段色：`isOK == false` → 强制红；否则 `<70` 绿 / `70–90` 黄 / `>90` 红。进度条右区按本行文本实测预留（`trailingWidth(for:)`，无文本 0，下限 `minTrailingRegionWidth` 84pt），条长下限 `minBarWidth` 150pt，右缘 `trailingRightMargin` 20pt，视图宽度取 `minimumWidth(hasLeftLabel:trailingWidth:)`。**不要**退回「固定预留 + 240pt 底宽」。
+- 段色：`isOK == false` → 强制红；否则 `<70` 绿 / `70–90` 黄 / `>90` 红。进度条右区按本行文本实测预留（`trailingReserveWidth(for:)`，无文本也预留下限 `minTrailingRegionWidth` 84pt、右区留白），条长下限 `minBarWidth` 150pt，右缘 `trailingRightMargin` 20pt，视图宽度取 `minimumWidth(hasLeftLabel:trailingWidth:)`。**不要**退回「固定预留 + 240pt 底宽」，也**不要**让无文本行把预留宽灌给进度条。
 
 ### 添加 Provider
 1. `ProviderID` 加 `case`（`rawValue` 小写连字符）+ `configSectionName` + `displayName`。
@@ -95,7 +95,7 @@ make clean   # rm -rf build .build
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1006 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1131 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
 - `Balance/`：`Providers.swift`（协议 + 三 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
 - `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`OpenCodeSessionRotator`（「更换 OpenCode Go session 标识」：文本外科手术 + 原子写，ADR-0018）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
@@ -104,7 +104,7 @@ make clean   # rm -rf build .build
 - `SleepGuard/`：`SleepGuard` / `IOPMAssertionAdapter` / `SessionExpiryTimer` / `CountdownTicker` / `CountdownFormatter`。
 - `Cleanup/`：`SessionCleanup`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。
 - `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板）。
-- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.11.0 / build 18，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0019-*.md`。
+- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.11.1 / build 19，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0019-*.md`。
 
 ## 运行 / 工具链
 

@@ -2560,12 +2560,18 @@ public enum SelfCheck {
             // 右区文本不得比其他菜单项更贴边：留白 ≥ 菜单内容缩进（分隔线 / 快捷键列停在 ~15pt）。
             check("Menu.bar.trailingRightMargin", UsageBarMenuItemView.trailingRightMargin >= 15)
 
-            // 右区预留宽度：无文本 → 0；短文本落回下限；长文本（含原始 status）按实测加宽且不挤掉进度条。
+            // 右区预留宽度：实测值无文本为 0；短文本落回下限；长文本（含原始 status）按实测加宽且不挤掉进度条。
             check("Menu.bar.trailingNone", UsageBarMenuItemView.trailingWidth(for: nil) == 0)
             check("Menu.bar.trailingEmpty", UsageBarMenuItemView.trailingWidth(for: "") == 0)
             check("Menu.bar.trailingFloor",
-                  UsageBarMenuItemView.trailingWidth(for: "1h0m 后重置") == UsageBarMenuItemView.minTrailingRegionWidth)
-            let longTrailing = UsageBarMenuItemView.trailingWidth(for: "rate-limited · 26d 后重置")
+                  UsageBarMenuItemView.trailingReserveWidth(for: "1h0m 后重置") == UsageBarMenuItemView.minTrailingRegionWidth)
+            // 布局侧：无文本也预留下限，否则空出来的宽度会灌给进度条（CommandCode 5h 的真实回归）。
+            let noTextReserve = UsageBarMenuItemView.trailingReserveWidth(for: nil)
+            let emptyReserve = UsageBarMenuItemView.trailingReserveWidth(for: "")
+            check("Menu.bar.emptyTextReservesFloor", noTextReserve == UsageBarMenuItemView.minTrailingRegionWidth)
+            check("Menu.bar.emptyStringReservesFloor", emptyReserve == UsageBarMenuItemView.minTrailingRegionWidth)
+            check("Menu.bar.noTextSharesCountdownLength", noTextReserve == UsageBarMenuItemView.trailingReserveWidth(for: "1h0m 后重置"))
+            let longTrailing = UsageBarMenuItemView.trailingReserveWidth(for: "rate-limited · 26d 后重置")
             check("Menu.bar.trailingLongWidens", longTrailing > UsageBarMenuItemView.minTrailingRegionWidth)
             check("Menu.bar.trailingLongKeepsMinBar",
                   UsageBarMenuItemView.barWidth(
@@ -2574,7 +2580,7 @@ public enum SelfCheck {
                       trailingWidth: longTrailing
                   ) >= UsageBarMenuItemView.minBarWidth)
             // 三窗口正常形态共用下限 → 条长一致（多行对齐）。
-            let normalTrailings = ["4h17m 后重置", "5d3h 后重置", "26d 后重置"].map(UsageBarMenuItemView.trailingWidth(for:))
+            let normalTrailings = ["4h17m 后重置", "5d3h 后重置", "26d 后重置"].map(UsageBarMenuItemView.trailingReserveWidth(for:))
             check("Menu.bar.normalRowsShareFloor", normalTrailings.allSatisfy { $0 == UsageBarMenuItemView.minTrailingRegionWidth })
 
             // 失败状态：每个 provider 自己的中文文案出现在自己的 section 里；两者互不牵连。

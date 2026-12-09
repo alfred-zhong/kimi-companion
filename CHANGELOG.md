@@ -53,6 +53,7 @@
 
 ### Bug 修复
 
+- 进度条行缺重置倒计时时（`CommandCode` 5h 拿不到 `resetAt`、倒计时刚过期等）进度条会占满整行、比同段其它行长一截：右区改为即使无文本也预留 84pt 留白，条长与带倒计时的行一致。
 - `--self-check` 偶发段错误：三个 Provider 改为并发抓取后，自检里的 HTTP 测试替身仍用无锁数组记录请求，多个任务同时追加触发数据竞争（崩溃报告栈停在数组追加处，SIGSEGV）。改为加锁的 `@unchecked Sendable`，请求记录与响应配置的读写一并纳入锁内。
 - 菜单「今日请求」长期偏小、2026-11-13 起塌成个位数（实测 5 次，而当日 `usage.record` 有 498 条）：请求次数此前数的是 `wire.jsonl` 的 `llm.request` 行，而 Kimi Code **桌面版**（本 app 服务的主要客户端）当天起根本不再写这种行——18 个当日 session 里只有唯一一个 CLI session 写了 5 条。改成数 `context.append_loop_event` 的 `event.type == "step.begin"`（两种客户端都写的「发起一次模型调用」标记；全量 67 个 wire 文件核过 100% 覆盖），`llm.request` 明确不计以免 CLI session 双计；同一行族的 `content.part` / `tool.call` / `step.end` 仍然不算请求（正文里出现 `step.begin` 字样也不会误计）。修后同一时刻的真实日志：今日请求 5 → ~600，且与独立脚本按 `step.begin` 统计的结果逐项一致。口径从「尝试」收窄为「发起」（同 step 内的重试不再单独计数，全量实测只差 3 条），`SelfCheck` 相应新增 `step.begin` 解析 / 同族事件不计 / `llm.request` 不计的断言（决策见 `docs/adr/0006-combined-usage.md` 的 Amendments）。
 - 清理预览弹窗从状态栏菜单弹出时 app 没有变成前台、面板也不是 key 窗口：`NSApp.activate(ignoringOtherApps:)` 从 macOS 14 起已废弃且对 `LSUIElement` app 常被忽略（实测 AppleScript `activate`、`open -a`、点自己的窗口都无法让它成为前台）。改为在 `present(_:)` 里补 `NSRunningApplication.current.activate(options: [.activateAllWindows])` 并显式 `makeKeyAndOrderFront`，避免面板以非 key 状态接收键盘与滚动事件。
