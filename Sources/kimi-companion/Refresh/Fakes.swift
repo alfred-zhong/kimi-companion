@@ -4,13 +4,16 @@ import Foundation
 public final class FakeBalanceSource: BalanceSource, @unchecked Sendable {
     public var next: BalanceCapture
     public var callCount = 0
+    /// 最近一次调用传入的已启用集合（断言「停用项不参与抓取」用）。
+    public var lastEnabledProviders: [ProviderID] = []
 
     public init(next: BalanceCapture) {
         self.next = next
     }
 
-    public func capture(now: Date) async -> BalanceCapture {
+    public func capture(now: Date, enabledProviders: [ProviderID]) async -> BalanceCapture {
         callCount += 1
+        lastEnabledProviders = enabledProviders
         return next
     }
 }

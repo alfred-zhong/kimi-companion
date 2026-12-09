@@ -1187,7 +1187,7 @@ public enum SelfCheck {
             let source = LiveBalanceSource(config: KimiConfigSource(configPath: configPath), http: http)
 
             // 三个 provider 都在 `capture` 循环里；凭据判定 / 请求 / 解码各走各的。
-            let capture = sync { await source.capture(now: now) }
+            let capture = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             // `ProviderID.supported` 每个都有键：即使某个 provider 失败，事实也照记。
             check("Source.perProvider.count", capture.perProvider.count == ProviderID.supported.count)
             check("Source.perProvider.includesOpencode", capture.perProvider.keys.contains(.opencodeGo))
@@ -1205,9 +1205,27 @@ public enum SelfCheck {
                 "https://api.moonshot.cn/v1/users/me/balance",
             ])
 
+            // 停用项完全不参与（ADR-0020）：只发已启用项的请求，事实里也只有它们。
+            let enabledURLsBefore = http.urls.count
+            let onlyEnabled = sync {
+                await source.capture(now: now, enabledProviders: [.deepseek])
+            }
+            check("Source.enabled.onlyKeys", Set(onlyEnabled.perProvider.keys) == [.deepseek])
+            check("Source.enabled.onlyRequests", http.urls.count - enabledURLsBefore == 1)
+            check("Source.enabled.value", onlyEnabled.capture(for: .deepseek).result?.balance == 65.92)
+            // 全停用：config 仍被读取（`default_model` 有值），但零请求、零事实。
+            let noneURLsBefore = http.urls.count
+            let noneEnabled = sync {
+                await source.capture(now: now, enabledProviders: [])
+            }
+            check("Source.enabledNone.noRequests", http.urls.count == noneURLsBefore)
+            check("Source.enabledNone.emptyFacts", noneEnabled.perProvider.isEmpty)
+            check("Source.enabledNone.notConfigMissing", noneEnabled.configMissing == false)
+            check("Source.enabledNone.defaultModel", noneEnabled.defaultModel == "OpenCode Go/deepseek-v4.1-flash")
+
             // 只让 Kimi 失败：另一个必须不受影响。
             http.setStatus(401, forHost: "api.moonshot.cn")
-            let partial = sync { await source.capture(now: now) }
+            let partial = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.independent.deepseekStillOK", partial.capture(for: .deepseek).result?.balance == 65.92)
             check("Source.independent.kimiFailed", partial.capture(for: .kimi).result == nil)
             check("Source.independent.kimiReason",
@@ -1223,7 +1241,7 @@ public enum SelfCheck {
             """
             try? Data(onlyDeepSeek.utf8).write(to: URL(fileURLWithPath: configPath))
             http.setStatus(200, forHost: "api.moonshot.cn")
-            let missing = sync { await source.capture(now: now) }
+            let missing = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.sectionMissing.deepseekOK", missing.capture(for: .deepseek).result?.balance == 65.92)
             check("Source.sectionMissing.opencode", missing.capture(for: .opencodeGo).failure == .providerMissing)
             check("Source.sectionMissing.kimi", missing.capture(for: .kimi).failure == .credentialSection(kimiNoSectionText))
@@ -1237,7 +1255,7 @@ public enum SelfCheck {
             api_key = ""
             """
             try? Data(emptyKey.utf8).write(to: URL(fileURLWithPath: configPath))
-            let empty = sync { await source.capture(now: now) }
+            let empty = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.emptyKey.deepseek", empty.capture(for: .deepseek).failure == .credentialEmpty)
             check("Source.emptyKey.opencode", empty.capture(for: .opencodeGo).failure == .credentialEmpty)
             check("Source.emptyKey.kimi", empty.capture(for: .kimi).failure == .credentialSection(kimiNoSectionText))
@@ -1251,7 +1269,7 @@ public enum SelfCheck {
             api_key = "\(goodKey)"
             """
             try? Data(envKey.utf8).write(to: URL(fileURLWithPath: configPath))
-            let envCapture = sync { await source.capture(now: now) }
+            let envCapture = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.envKey.deepseek", envCapture.capture(for: .deepseek).failure == .credentialEnv)
             check("Source.envKey.opencodeOK", envCapture.capture(for: .opencodeGo).result != nil)
             check("Source.envKey.kimi", envCapture.capture(for: .kimi).failure == .credentialSection(kimiNoSectionText))
@@ -1268,7 +1286,7 @@ public enum SelfCheck {
             api_key = ""
             """
             try? Data(kimiEmptyKey.utf8).write(to: URL(fileURLWithPath: configPath))
-            let kimiEmpty = sync { await source.capture(now: now) }
+            let kimiEmpty = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.kimi.emptyKey",
                   kimiEmpty.capture(for: .kimi).failure == .credentialSection("services.moonshot_search 的 api_key 为空"))
             check("Source.kimi.emptyKey.doesNotDisturbOthers",
@@ -1283,7 +1301,7 @@ public enum SelfCheck {
             api_key_env = "MOONSHOT_API_KEY"
             """
             try? Data(kimiEnvOnly.utf8).write(to: URL(fileURLWithPath: configPath))
-            let kimiEnv = sync { await source.capture(now: now) }
+            let kimiEnv = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.kimi.envOnly",
                   kimiEnv.capture(for: .kimi).failure
                   == .credentialSection("services.moonshot_search 使用 api_key_env，本 app 只读内联 api_key"))
@@ -1295,7 +1313,7 @@ public enum SelfCheck {
             api_key = "\(goodKey)"
             """
             try? Data(kimiFetchOnly.utf8).write(to: URL(fileURLWithPath: configPath))
-            let kimiOnly = sync { await source.capture(now: now) }
+            let kimiOnly = sync { await source.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.kimi.fetchFallbackSucceeds", kimiOnly.capture(for: .kimi).result?.balance == 49.58894)
             check("Source.kimi.fetchFallbackOthersMissing",
                   kimiOnly.capture(for: .deepseek).failure == .providerMissing
@@ -1303,13 +1321,19 @@ public enum SelfCheck {
 
             // config.toml 不可读 → 全局降级，每个都带 configUnreadable。
             let missingConfig = LiveBalanceSource(config: KimiConfigSource(configPath: "\(root.path)/gone.toml"), http: http)
-            let unreadable = sync { await missingConfig.capture(now: now) }
+            let unreadable = sync { await missingConfig.capture(now: now, enabledProviders: ProviderID.supported) }
             check("Source.configMissing.flag", unreadable.configMissing == true)
             check("Source.configMissing.deepseek", unreadable.capture(for: .deepseek).failure?.statusBarTag == "配置")
             check("Source.configMissing.opencode",
                   unreadable.capture(for: .opencodeGo).failure?.statusBarTag == "配置")
             check("Source.configMissing.kimi", unreadable.capture(for: .kimi).failure?.statusBarTag == "配置")
             check("Source.configMissing.noHTTP", unreadable.capture(for: .deepseek).result == nil)
+            // 全局失败也只覆盖已启用项：停用项不该带着 `配置` 错误出现在事实里。
+            let unreadableSubset = sync {
+                await missingConfig.capture(now: now, enabledProviders: [.kimi])
+            }
+            check("Source.configMissing.subsetOnly", Set(unreadableSubset.perProvider.keys) == [.kimi])
+            check("Source.configMissing.subsetFlag", unreadableSubset.configMissing == true)
         }
 
         // MARK: - WireLineParser（usage.record + step.begin 解析）
@@ -2197,6 +2221,34 @@ public enum SelfCheck {
 
             // 5) 尚未采集 → "···"。
             check("Title.empty", StatusBarPresenter.renderTitle(.init()).string == "\u{2009}\u{2009}···")
+
+            // 5b) 停用（ADR-0020）：显式选中项已停用 → 中性空态 `—`；
+            // 自动解析到停用项 → `⚠︎停用`；configMissing 仍压过这两种。
+            check("Title.disabledSelected.explicit",
+                  StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: .deepseek, enabledProviders: [.kimi], balances: [.deepseek: dsState])
+                  ).string == "\u{2009}\u{2009}—")
+            check("Title.disabledSelected.explicitNoValue",
+                  !StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: .deepseek, enabledProviders: [.opencodeGo], balances: [.deepseek: dsState])
+                  ).string.contains("¥65.92"))
+            check("Title.auto.disabledProvider",
+                  StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: .unknown, enabledProviders: [.deepseek],
+                            autoEnabled: true, autoFailure: .disabledProvider(.kimi))
+                  ).string == "\u{2009}\u{2009}⚠︎停用")
+            check("Title.auto.disabledNoCoffee",
+                  !StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: .unknown, enabledProviders: [.deepseek],
+                            caffeinateSession: CaffeinateSession(
+                                bucket: .sixtyMinutes, startedAt: now, endAt: now.addingTimeInterval(3600)
+                            ),
+                            autoEnabled: true, autoFailure: .disabledProvider(.kimi))
+                  ).string.contains("\u{2615}"))
+            check("Title.disabled.configMissingDominates",
+                  StatusBarPresenter.renderTitle(
+                      .init(configMissing: true, selectedProvider: .deepseek, enabledProviders: [])
+                  ).string == "\u{2009}\u{2009}?kimi")
             check("Title.notSelected.showsPlaceholder",
                   StatusBarPresenter.renderTitle(.init(selectedProvider: .opencodeGo, balances: [.deepseek: dsState])).string
                   == "\u{2009}\u{2009}···")
@@ -2286,6 +2338,13 @@ public enum SelfCheck {
             // 选中值不在 `supported` 里（理论上自愈后不会出现）时退化为原序，不丢 section。
             check("Menu.order.unknownSelectionFallsBack",
                   StatusBarPresenter.orderedProviders(selected: .unknown) == ProviderID.supported)
+            // 停用项不参与排序；选中值被停用时退化为已启用项原序。
+            check("Menu.order.filtersDisabled",
+                  StatusBarPresenter.orderedProviders(
+                      selected: .kimi, enabled: [.deepseek, .kimi]
+                  ) == [.kimi, .deepseek])
+            check("Menu.order.disabledSelectionFallsBack",
+                  StatusBarPresenter.orderedProviders(selected: .deepseek, enabled: [.kimi]) == [.kimi])
             // 渲染层同样跟着置顶：选 OpenCode Go 时它的 header 就是菜单第一项。
             check("Menu.order.opencodeSectionAtTop",
                   StatusBarPresenter.renderMenu(.init(selectedProvider: .opencodeGo), now: now)
@@ -2686,6 +2745,51 @@ public enum SelfCheck {
                       .init(selectedProvider: .unknown, autoEnabled: true, autoFailure: .missingDefaultModel), now: now
                   ).map(\.title).filter { providerHeaders.contains($0) } == ProviderID.supported.map(\.displayName))
 
+            // 停用（ADR-0020）：只渲染已启用 section，子菜单同步过滤，用量块不受影响。
+            let disabledMenu = StatusBarPresenter.renderMenu(
+                .init(selectedProvider: .deepseek, enabledProviders: [.deepseek, .kimi], daily: daily),
+                now: now
+            )
+            let disabledTitles = disabledMenu.map(\.title)
+            check("Menu.disabled.hidesSections",
+                  disabledTitles.filter { providerHeaders.contains($0) } == ["DeepSeek", "Kimi"])
+            check("Menu.disabled.keepsUsage",
+                  disabledTitles.contains { $0.hasPrefix("今日 · 请求 137") })
+            check("Menu.disabled.submenuFiltered",
+                  disabledMenu.first { $0.title == "菜单栏显示" }?.submenu?.map(\.title)
+                  == ["自动（跟随默认模型）", "DeepSeek ✓", "Kimi"])
+            check("Menu.disabled.submenuActionsKept",
+                  disabledMenu.first { $0.title == "菜单栏显示" }?.submenu?.dropFirst().allSatisfy {
+                      $0.action == .selectProvider
+                  } == true)
+            // 停用 OpenCode Go 时，它段末的「更换 session 标识」也一并消失。
+            check("Menu.disabled.hidesSessionRotation",
+                  !disabledTitles.contains { $0.hasPrefix("更换 OpenCode Go session 标识") })
+
+            // 全停用：一行说明替代所有 section，用量块照旧；子菜单只剩「自动」。
+            let allDisabledMenu = StatusBarPresenter.renderMenu(.init(enabledProviders: [], daily: daily), now: now)
+            check("Menu.disabledAll.hint",
+                  allDisabledMenu.map(\.title).contains("所有 provider 已停用，可在偏好设置中启用"))
+            check("Menu.disabledAll.noSections",
+                  !allDisabledMenu.map(\.title).contains { providerHeaders.contains($0) })
+            check("Menu.disabledAll.keepsUsage",
+                  allDisabledMenu.map(\.title).contains { $0.hasPrefix("今日 · 请求 137") })
+            check("Menu.disabledAll.submenuOnlyAuto",
+                  allDisabledMenu.first { $0.title == "菜单栏显示" }?.submenu?.map(\.title)
+                  == ["自动（跟随默认模型）"])
+            check("Menu.disabledAll.noLeadingSeparator",
+                  allDisabledMenu.first?.title == "所有 provider 已停用，可在偏好设置中启用")
+
+            // 自动解析到停用项：自动项后缀给出具体原因（不是「未匹配」）。
+            let autoDisabledMenu = StatusBarPresenter.renderMenu(
+                .init(selectedProvider: .unknown, enabledProviders: [.deepseek],
+                      autoEnabled: true, autoFailure: .disabledProvider(.kimi)),
+                now: now
+            )
+            check("Menu.autoDisabled.suffix",
+                  autoDisabledMenu.first { $0.title == "菜单栏显示" }?.submenu?.first?.title
+                  == "自动（跟随默认模型 · \"Kimi\" 已停用） ✓")
+
             // Caffeinate 子菜单 + 倒计时行 + 取消守护。
             let caffSub = items.first { $0.title == "阻止系统休眠" }?.submenu
             check("Menu.caffeinate.submenu", caffSub?.map(\.title) == ["30 分钟", "60 分钟", "120 分钟"])
@@ -2872,6 +2976,102 @@ public enum SelfCheck {
             source.next = capture("Kimi/k3")
             sync { await rc.tick() }
             check("Auto.explicitStays", state.selectedProvider == .deepseek)
+        }
+
+        // MARK: - RefreshController：provider 停用（ADR-0020）
+
+        do {
+            let dsOK = BalanceResult(provider: .deepseek, balance: 65.92, currency: .cny, isAvailable: true)
+            let ocOK = BalanceResult(provider: .opencodeGo, balance: 16, currency: .percent, usedPercent: 16)
+            let kimiOK = BalanceResult(provider: .kimi, balance: 49.59, currency: .cny, isAvailable: true)
+            func capture(_ model: String? = nil) -> BalanceCapture {
+                BalanceCapture(
+                    perProvider: [
+                        .deepseek: ProviderCapture(result: dsOK),
+                        .opencodeGo: ProviderCapture(result: ocOK),
+                        .kimi: ProviderCapture(result: kimiOK),
+                    ],
+                    configMissing: false, defaultModel: model, capturedAt: now
+                )
+            }
+            let source = FakeBalanceSource(next: capture())
+            let state = AppState()
+            let rc = RefreshController(balanceSource: source, dailySource: FakeDailyUsageSource(), state: state)
+            var persisted: [ProviderID] = []
+            rc.onSelectionChanged = { persisted.append($0) }
+
+            sync { await rc.tick() }
+            check("Disable.initialAllEnabled", state.enabledProviders == ProviderID.supported)
+
+            // 停用当前展示项 → 改选第一个仍启用项并持久化；停用项的余额状态立即丢弃。
+            MainActor.assumeIsolated {
+                rc.updateEnabledProviders([.opencodeGo, .commandCode, .kimi])
+            }
+            check("Disable.selectedMovesToFirstEnabled", state.selectedProvider == .opencodeGo)
+            check("Disable.persistedSelection", persisted.last == .opencodeGo)
+            check("Disable.dropsDisabledBalance", state.balances[.deepseek] == nil)
+            check("Disable.keepsEnabledBalance", state.balances[.kimi]?.result?.balance == 49.59)
+
+            // 下一 tick 只把已启用集合交给 Source。
+            sync { await rc.tick() }
+            check("Disable.captureUsesEnabled",
+                  source.lastEnabledProviders == [.opencodeGo, .commandCode, .kimi])
+
+            // tick 途中被停用的 provider：即使回包里带着它，落地时也不能复活。
+            source.next = capture()
+            MainActor.assumeIsolated {
+                rc.updateEnabledProviders([.deepseek, .kimi])
+            }
+            sync { await rc.tick() }
+            check("Disable.inflightDropped",
+                  state.balances[.opencodeGo] == nil && state.balances[.deepseek] != nil)
+
+            // 全部停用：状态清空，标题 `—`。
+            MainActor.assumeIsolated { rc.updateEnabledProviders([]) }
+            check("Disable.allOff", state.enabledProviders.isEmpty && state.balances.isEmpty)
+            check("Disable.allOff.title",
+                  StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: state.selectedProvider,
+                            enabledProviders: state.enabledProviders,
+                            balances: state.balances)
+                  ).string == "\u{2009}\u{2009}—")
+
+            // 重新启用：立即抓一次余额（不等下个 tick），并改选刚启用的那个。
+            let callsBefore = source.callCount
+            MainActor.assumeIsolated { rc.updateEnabledProviders([.kimi]) }
+            let deadline = Date().addingTimeInterval(1)
+            while source.callCount == callsBefore && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            check("Disable.reenable.fetchesImmediately", source.callCount > callsBefore)
+            check("Disable.reenable.selectsNewlyEnabled", state.selectedProvider == .kimi)
+            check("Disable.reenable.persisted", persisted.last == .kimi)
+
+            // 自动模式：解析到停用项 → `.unknown` + `.disabledProvider`，重新启用即恢复。
+            let autoSource = FakeBalanceSource(next: capture("Kimi/k3"))
+            let autoState = AppState()
+            let autoRC = RefreshController(
+                balanceSource: autoSource, dailySource: FakeDailyUsageSource(), state: autoState
+            )
+            sync { await autoRC.tick() }
+            sync { await autoRC.enableAuto() }
+            check("Disable.auto.resolvesKimi", autoState.selectedProvider == .kimi && autoState.autoFailure == nil)
+            MainActor.assumeIsolated {
+                autoRC.updateEnabledProviders([.deepseek, .opencodeGo, .commandCode])
+            }
+            check("Disable.auto.disabledFailure", autoState.autoFailure == .disabledProvider(.kimi))
+            check("Disable.auto.disabledSelection", autoState.selectedProvider == .unknown)
+            check("Disable.auto.disabledTitle",
+                  StatusBarPresenter.renderTitle(
+                      .init(selectedProvider: autoState.selectedProvider,
+                            enabledProviders: autoState.enabledProviders,
+                            balances: autoState.balances,
+                            autoEnabled: autoState.autoEnabled,
+                            autoFailure: autoState.autoFailure)
+                  ).string == "\u{2009}\u{2009}⚠︎停用")
+            MainActor.assumeIsolated { autoRC.updateEnabledProviders(ProviderID.supported) }
+            check("Disable.auto.recovers",
+                  autoState.selectedProvider == .kimi && autoState.autoFailure == nil)
         }
 
         // MARK: - SleepGuard（FakeIOPMAssertionAdapter + RecordingSessionExpiryTimer）
@@ -4147,6 +4347,37 @@ public enum SelfCheck {
             check("Settings.auto.persistsOff", defaults.bool(forKey: SettingsStore.autoKey) == false)
             // 自动开关与显式选择正交：开关不改写 selectedProvider 键。
             check("Settings.auto.keepsExplicitProvider", defaults.string(forKey: SettingsStore.providerKey) == nil)
+
+            // Provider 停用开关（ADR-0020）：默认全启用、键不存在不写盘、持久化可恢复。
+            defaults.removeObject(forKey: SettingsStore.disabledProvidersKey)
+            let toggleStore = SettingsStore(defaults: defaults)
+            check("Settings.providers.defaultAllEnabled",
+                  toggleStore.enabledProviders == ProviderID.supported)
+            check("Settings.providers.defaultNotPersisted",
+                  defaults.object(forKey: SettingsStore.disabledProvidersKey) == nil)
+
+            toggleStore.setEnabled(false, for: .opencodeGo)
+            toggleStore.setEnabled(false, for: .deepseek)
+            check("Settings.providers.enabledOrder",
+                  toggleStore.enabledProviders == [.commandCode, .kimi])
+            check("Settings.providers.isEnabled",
+                  toggleStore.isEnabled(.kimi) && !toggleStore.isEnabled(.deepseek))
+            check("Settings.providers.persistSorted",
+                  defaults.stringArray(forKey: SettingsStore.disabledProvidersKey)
+                  == ["deepseek", "opencode-go"])
+            check("Settings.providers.restores",
+                  SettingsStore(defaults: defaults).disabledProviders == [.deepseek, .opencodeGo])
+            toggleStore.setEnabled(true, for: .deepseek)
+            check("Settings.providers.reenable",
+                  toggleStore.isEnabled(.deepseek) && !toggleStore.isEnabled(.opencodeGo))
+
+            // 非法 rawValue 读取时忽略，但初始化不自愈写盘（沿用既有纪律）。
+            defaults.set(["zenmux", "deepseek"], forKey: SettingsStore.disabledProvidersKey)
+            let dirtyToggle = SettingsStore(defaults: defaults)
+            check("Settings.providers.ignoresUnknown", dirtyToggle.disabledProviders == [.deepseek])
+            check("Settings.providers.noHealOnInit",
+                  defaults.stringArray(forKey: SettingsStore.disabledProvidersKey)
+                  == ["zenmux", "deepseek"])
         }
 
         // MARK: - LogoCatalog / 落地资源

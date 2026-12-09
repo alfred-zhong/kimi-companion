@@ -118,6 +118,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         }
         state.$configMissing.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
         state.$balances.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
+        state.$enabledProviders.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
         state.$daily.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
         state.$lastDailyError.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
         state.$caffeinateSession.receive(on: RunLoop.main).sink { _ in bridge() }.store(in: &cancellables)
@@ -146,6 +147,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         StatusBarPresenter.Inputs(
             configMissing: state.configMissing,
             selectedProvider: state.selectedProvider,
+            enabledProviders: state.enabledProviders,
             balances: state.balances,
             daily: state.daily,
             lastDailyError: state.lastDailyError,
@@ -224,11 +226,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
     private func refreshLogo() {
         let pid = state.selectedProvider
         let active = state.caffeinateSession != nil
-        let cacheKey = "\(pid.rawValue)#\(active ? "active" : "idle")"
+        // `?kimi` / `⚠︎模型` / `⚠︎停用` / `—` 这些「没有 provider 可展示」的分支不显示 logo，
+        // 免得把某一家的品牌 mark 借给一个空态。
+        let visible = !state.configMissing
+            && pid != .unknown
+            && state.enabledProviders.contains(pid)
+        let cacheKey = visible ? "\(pid.rawValue)#\(active ? "active" : "idle")" : "none"
         // 同一 key 对应的 image 永远相同，重复赋值只会让 button 重新布局。
         guard lastLogoKey != cacheKey else { return }
         let image: NSImage?
-        if let cached = logoCache[cacheKey] {
+        if !visible {
+            image = nil
+        } else if let cached = logoCache[cacheKey] {
             image = cached
         } else if let base = LogoCatalog.image(for: pid) {
             image = active ? Self.whiteFilled(template: base) : base
@@ -488,7 +497,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
     @objc private func selectProvider(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let pid = ProviderID(rawValue: raw),
-              ProviderID.supported.contains(pid)
+              ProviderID.supported.contains(pid),
+              state.enabledProviders.contains(pid)
         else { return }
         MainActor.assumeIsolated {
             onSelectProvider(pid)

@@ -5,7 +5,7 @@
 macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展示 kimi-code desktop 所用第三方 provider 的余额 / 配额，加一份**合并口径**的今日 token、发起请求次数与最近 10 次性能（不区分 provider / model）。每 30 / 60 / 120s 刷新（默认 60s）。
 
 - `DeepSeek`：余额 CNY，金额右侧带峰谷字形 ` 峰` / ` 谷`（ADR-0011）；`OpenCode Go`：5h / 7d / 月度三窗口配额，已用百分比（ADR-0010 Amendments 恢复启用；段末可手动更换 session 标识，ADR-0018）；`CommandCode`：5h / 7d / 月度三窗口配额，纯百分比（ADR-0019）；`Kimi`：Moonshot 可用余额 CNY，单行 `余额 ¥49.59`，`available_balance ≤ 0` 追加 ` ⚠`。
-- 「菜单栏显示」= 显式选择或用户开启的「自动」（跟随 `default_model`，ADR-0013）。抓取失败永不空白：`?kimi` / `⚠︎<短标签>` / `⚠︎模型`，菜单给出可照抄去改配置的中文说明。
+- 「菜单栏显示」= 显式选择或用户开启的「自动」（跟随 `default_model`，ADR-0013）。每个受支持 provider 另有一个偏好开关（ADR-0020）：停用后不抓取、不显示，但今日用量仍按合并口径统计。抓取失败永不空白：`?kimi` / `⚠︎<短标签>` / `⚠︎模型` / `⚠︎停用` / `—`，菜单给出可照抄去改配置的中文说明。
 - 有意不支持 first-party `managed:kimi-code`（`api_key` 恒空、走 OAuth，本地 `oauth/usage` 只覆盖该账号）。
 
 ## 硬性不变量
@@ -13,7 +13,8 @@ macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展�
 - **凭据**：只读 `~/.kimi-code/config.toml` 的内联 `api_key`（ADR-0002）。通用来源 `[providers.<段名>]`；`[services.moonshot_search]` / `[services.moonshot_fetch]` 是**只服务 `Kimi` 的例外**（ADR-0008），不得扩成通用凭据通道。对 `config.toml` 的**唯一写入例外**是「更换 OpenCode Go session 标识」：只改 `[providers."OpenCode Go".custom_headers].x-opencode-session`（ADR-0018）。其余字段不写回、不读 Keychain、不读 `api_key_env`、不碰 kimi-code 本地 HTTP server（`server/instances/*.json`、`server.token`、`mcp.json`）。
 - **用量是合并的一份**（ADR-0006 / 0014）：`usage.record`（token）与 `step.begin`（请求次数）无条件求和；`step.end` 只贡献最近 10 次性能观测，token 与请求次数恒 0，**绝不**并入 `TokenStats`。不按 provider / model 分组，`model` / `modelAlias` / `provider` 完全不读。菜单里 provider section 只放余额 / 配额（唯一例外是 OpenCode Go 段末尾的「更换 OpenCode Go session 标识」，ADR-0018），用量块独立成段放在最后。请求次数是**发起**口径（含被中断的尝试），≥「拿到 usage 的调用数」。
 - **无磁盘缓存**：每 tick 实时抓取 + 增量读日志，Read Cursor / 目录项缓存 / 索引提示缓存只在进程内（ADR-0004）；HTTP 走 ephemeral 会话，不写 `~/Library/Caches/<bundle-id>/`。运行期持久化只有 UserDefaults；受控写盘只有清理动作（ADR-0007 / 0009 / 0015）与「更换 OpenCode Go session 标识」（ADR-0018）。
-- **切换 provider 只由用户触发**（ADR-0005 / 0013）：默认显式选择，`default_model` 推导只在首启用一次；「自动」模式每 tick 解析并写入 `selectedProvider`，失败置 `.unknown`（`⚠︎模型`）。**绝不因抓取失败 / 健康度切换**。
+- **切换 provider 只由用户触发**（ADR-0005 / 0013 / 0020）：来源只有「菜单栏显示」与偏好开关。默认显式选择，`default_model` 推导只在首启用一次；「自动」模式每 tick 解析并写入 `selectedProvider`，解析失败置 `.unknown`（`⚠︎模型`），解析到停用项置 `.unknown` + `.disabledProvider`（`⚠︎停用`）。**绝不因抓取失败 / 健康度切换**；停用当前展示项时才改选第一个仍启用项（用户动作）。
+- **Provider 启用开关**（ADR-0020）：持久化到 UserDefaults `disabledProviders`（rawValue 数组，缺省 = 全启用）。停用 = 不抓取、不做凭据检查、不渲染 section、不进「菜单栏显示」、不留余额状态；启用立即抓一次余额。tick 回包落状态时按**当时**的启用集合过滤，途中被停用的不复活。全停用时菜单栏 `—`、菜单用一行说明替代；`?kimi` 仍压过一切。今日用量 / 最近 N 次性能**不受影响**。
 - **不 shell-out 任何上游 CLI**。新增 provider = 枚举 case + `BalanceProvider.fetch` + 在 `LiveBalanceSource.captureOne` 的穷尽 `switch` 里声明凭据来源（漏了编译失败）。
 - `ProviderBalanceState.isStale` 是余额侧唯一的退化路径：失败但有旧值时保留并标注。
 
@@ -36,7 +37,7 @@ macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展�
 ```
 @main KimiCompanion.main → AppDelegate.applicationDidFinishLaunching（DI 全构造器注入，无单例）
   installMainMenu · KimiConfigSource · SettingsStore · WireLogReader
-  LiveBalanceSource（ProviderID.supported 并发各跑一遍）· LiveDailyUsageSource
+  LiveBalanceSource（已启用 provider 并发各跑一遍；全停用零请求）· LiveDailyUsageSource
   RefreshController · SessionCleanup · SleepGuard · SettingsWindowController · StatusBarController · OpenCodeSessionRotator
 
 tick: balanceSource.capture → config.load → 逐 provider[凭据来源 → 凭据检查 → fetch] → BalanceCapture
@@ -62,7 +63,7 @@ make clean   # rm -rf build .build
 ### 异步 / 状态
 - 不引入 `DispatchQueue` / `actor`（`WireLogReader` 用 `NSLock`，`SleepGuard` 用 `@MainActor`）；fetch 用 `async/await`，回主线程 `await MainActor.run { … }`，Combine 桥接 `MainActor.assumeIsolated`。
 - tick 用 `Timer.scheduledTimer`（`.common`，50% `tolerance`），每次 fire 包 `Task { @MainActor in await controller.tick() }`；`StatusBarController.init` 额外 fire 一次首 tick。`WireLogReader.events(now:)` 是阻塞 I/O，不在主线程直接调。
-- `AppState`（`ObservableObject, @unchecked Sendable`）8 个 `@Published`：`configMissing` / `balances` / `daily` / `lastDailyError` / `caffeinateSession` / `selectedProvider` / `autoEnabled` / `autoFailure`；修改只经主线程 setter，`balances` / `daily` / `lastDailyError` 值未变不 publish。余额是 per-provider 字典，合并细节封在 `RefreshController.balanceOutcome(for:)`。倒计时不走 `AppState`（菜单侧 in-place 改 `NSMenuItem.title`）。跨任务类型 `Sendable`，跨线程持有者 `@unchecked Sendable` + 命名 setter。
+- `AppState`（`ObservableObject, @unchecked Sendable`）9 个 `@Published`：`configMissing` / `balances` / `daily` / `lastDailyError` / `caffeinateSession` / `selectedProvider` / `enabledProviders` / `autoEnabled` / `autoFailure`；修改只经主线程 setter，`balances` / `daily` / `lastDailyError` 值未变不 publish。余额是 per-provider 字典，合并细节封在 `RefreshController.balanceOutcome(for:)`。倒计时不走 `AppState`（菜单侧 in-place 改 `NSMenuItem.title`）。跨任务类型 `Sendable`，跨线程持有者 `@unchecked Sendable` + 命名 setter。
 
 ### 错误处理
 - `HTTPError`：`timeout | unauthorized(status:) | rateLimited | server(status:) | invalidResponse | missingCredential`，非 2xx 在 `URLSessionHTTPClient` 分类。`humanReadable(_:)` 映射中文文案（`请求超时 (10 秒)` / `鉴权失败 (401)` / `请求过快 (429)` / `服务异常 (5xx)` / `响应解析失败` / `凭据缺失`），缺省回退 `localizedDescription`。
@@ -72,8 +73,8 @@ make clean   # rm -rf build .build
 
 ### 命名 / 文案
 - 值类型优先（`BalanceResult` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` …），行为 / 纯函数走 `enum` 单例（`BalanceRegistry` / `SelfCheck` / `CompactFormatter` / `StatusBarPresenter` / `LogoCatalog` / `MenuBarSelection` …）。
-- `ProviderID.supported`（`[.deepseek, .opencodeGo, .commandCode, .kimi]`）是「菜单里永远都在的 provider」的唯一来源；抓取循环、子菜单、`default_model` 前缀解析都只读它。其顺序只决定其余 section 的相对顺序；菜单里选中者置顶（ADR-0012），子菜单固定「自动」+ 原序。`allCases` 含 `.unknown`，作前缀未匹配哨兵 / 自动解析失败值 / 查表缺省。`Kimi` 的 `configSectionName` 只承担展示名与前缀匹配，不代表存在 `[providers.Kimi]` 段。
-- `renderTitle` 优先级：`configMissing("?kimi") > 自动解析失败(⚠︎模型) > 选中 provider 的 result > 其 failure(⚠︎<短标签>) > "···"`，只看选中 provider。`?kimi` / `⚠︎模型` 分支不追加 ☕、不显示 logo。所有分支头部补两个 Thin Space（`\u{2009}\u{2009}`）；caffeinate 激活时余额右侧追加 ` ☕`（咖啡色 `#8B5A2B`）；选 DeepSeek 且余额有值时金额与 ☕ 之间恒有 ` 峰` / ` 谷`（ADR-0011，失败 / `configMissing` / 表外年份不挂）。`renderTitle` / `renderMenu` 接受 `now:`（默认 `Date()`），`SelfCheck` 靠它钉死时刻。
+- `ProviderID.supported`（`[.deepseek, .opencodeGo, .commandCode, .kimi]`）是「编译期受支持 provider」的唯一来源：默认启用集合、抓取循环、子菜单、`default_model` 前缀解析都以它为基；用户侧停用只把它过滤成 `enabledProviders`，不改它本身。其顺序决定已启用 section 的相对顺序；菜单里选中者置顶（ADR-0012），子菜单固定「自动」+ 已启用项原序。`allCases` 含 `.unknown`，作前缀未匹配哨兵 / 自动解析失败值 / 查表缺省。`Kimi` 的 `configSectionName` 只承担展示名与前缀匹配，不代表存在 `[providers.Kimi]` 段。
+- `renderTitle` 优先级：`configMissing("?kimi") > 自动解析失败(⚠︎模型 / ⚠︎停用) > 显式选中项不可用("—") > 选中 provider 的 result > 其 failure(⚠︎<短标签>) > "···"`，只看选中 provider。`?kimi` / `⚠︎模型` / `⚠︎停用` / `—` 分支不追加 ☕、不显示 logo。所有分支头部补两个 Thin Space（`\u{2009}\u{2009}`）；caffeinate 激活时余额右侧追加 ` ☕`（咖啡色 `#8B5A2B`）；选 DeepSeek 且余额有值时金额与 ☕ 之间恒有 ` 峰` / ` 谷`（ADR-0011，失败 / `configMissing` / 表外年份不挂）。`renderTitle` / `renderMenu` 接受 `now:`（默认 `Date()`），`SelfCheck` 靠它钉死时刻。
 - 时间：`formatHMS(_:)` → `HhMm`；`formatDuration(_:)` ≥24h 用 `XdYh`，否则 `HhMm`，无空格。
 - 用量行（`dailyLine`）：`今日 · 请求 N · ↑in · ↓out · ⚡cacheRead · 🎯hit%` + `近N次 · <speed> tok/s · 首字 <x.x>s`，均为合并口径；性能无样本时整行隐藏。菜单只有这两行，无 per-provider 用量行。请求次数走 `CompactFormatter`，与 token 同一进位数。
 - 本 app **不写日志文件**，也不 `print` 运行时信息（`SelfCheck` 的 `print` 是唯一输出）。错误文案集中在 `ProviderFailure.menuText(provider:)` + `humanReadable(_:)`，新增分支优先复用。
@@ -89,13 +90,13 @@ make clean   # rm -rf build .build
 ### 添加 Provider
 1. `ProviderID` 加 `case`（`rawValue` 小写连字符）+ `configSectionName` + `displayName`。
 2. `Balance/Providers.swift` 加 `struct XxxProvider: BalanceProvider`，实现 `hasCredential(creds:)` + `fetch(creds:http:) async throws`；凭据经 `CredentialSource`，默认读自己的 `[providers.<段名>]`。刻意偏离（读 `[services.*]` / 写死端点，如 `Kimi`）必须在 `captureOne` 的穷尽 `switch` 显式声明凭据来源，并单独记一条 ADR。
-3. `BalanceRegistry.provider(for:config:)` 补路由（`base_url` 经 `normalizeBaseURL` 去尾斜杠 + 强制 HTTPS；写死端点的不读 `base_url`），并加入 `ProviderID.supported`。
+3. `BalanceRegistry.provider(for:config:)` 补路由（`base_url` 经 `normalizeBaseURL` 去尾斜杠 + 强制 HTTPS；写死端点的不读 `base_url`），并加入 `ProviderID.supported`（新 provider 默认启用，`disabledProviders` 里没有它）。
 4. percent 型给 `quotaWindows`（自动渲染进度条行）；金额型给 `balance` + `currency`（`isAvailable == false` 自动追加 ` ⚠`）。
 5. `LogoCatalog.assetBaseName(for:)` 补基名并落地 `Resources/<基名>@2x.png` / `@3x.png`；`SelfCheck` 补路由 / 解码 / URL / 凭据预检断言。
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1131 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1183 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
 - `Balance/`：`Providers.swift`（协议 + 三 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
 - `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`OpenCodeSessionRotator`（「更换 OpenCode Go session 标识」：文本外科手术 + 原子写，ADR-0018）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
@@ -103,8 +104,8 @@ make clean   # rm -rf build .build
 - `Usage/`：`WireLineParser`（事件 → `UsageEvent`）、`WireLogReader`（增量 + 进程内缓存 + 索引提示，ADR-0004）、`DailyUsageAggregator`、`Formatting`（K/M/B）。
 - `SleepGuard/`：`SleepGuard` / `IOPMAssertionAdapter` / `SessionExpiryTimer` / `CountdownTicker` / `CountdownFormatter`。
 - `Cleanup/`：`SessionCleanup`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。
-- `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板）。
-- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.11.1 / build 19，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0019-*.md`。
+- `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板：刷新间隔、Provider 启用开关、清理策略）。
+- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.12.0 / build 20，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0020-*.md`。
 
 ## 运行 / 工具链
 
@@ -118,8 +119,9 @@ make clean   # rm -rf build .build
 
 - 无 XCTest / Swift Testing：测试是 `SelfCheck` 进程级断言，由 `--self-check` 调用（`make test` 等价）。新增断言在 `SelfCheck.run()` 里加 `check("...", cond)`，不要引入 XCTest。
 - 退出码：0 = 全部通过（`[self-check] OK (全部通过)`）；1 = 任意失败（`[self-check] FAIL (N):` + 失败 label）。
-- 覆盖：provider 解码 / URL / 凭据预检、自动模式、`DeepSeekPricing`、用量读取（parser / reader 增量契约 / aggregator）、tick 编排、presenter 渲染与菜单结构、进度条、`SleepGuard`、logo 与 app 图标、清理全流程（含临时目录端到端）、session 标识更换（文本形态 + 临时目录端到端，绝不碰真实 `config.toml`）。
+- 覆盖：provider 解码 / URL / 凭据预检、Provider 启用开关（只抓已启用项 / 全停用零请求 / 菜单过滤 / 选择迁移 / 自动停用）、自动模式、`DeepSeekPricing`、用量读取（parser / reader 增量契约 / aggregator）、tick 编排、presenter 渲染与菜单结构、进度条、`SleepGuard`、logo 与 app 图标、清理全流程（含临时目录端到端）、session 标识更换（文本形态 + 临时目录端到端，绝不碰真实 `config.toml`）。
 - 手动烟测：菜单栏余额 / `X%` / logo；「菜单栏显示」切换即时生效且选中者置顶；「自动」跟随 `default_model`，改坏显示 `⚠︎模型` 并能恢复；偏好档位 ~1 tick 生效；阻止休眠变咖啡色胶囊 + ` ☕`；清理点「取消」不删任何东西，确认后目录里不出现任何 `.bak-*`，`projects.json` 里空工作区已移除；删掉 `Kimi` 凭据应见 `⚠︎凭据`。
+- Provider 开关烟测：逐个关闭看 section / 子菜单 / 菜单栏同步消失；关掉正在展示的那个应改选第一个仍启用项；全关显示 `—` 且菜单只剩说明与用量；自动模式关掉 `default_model` 指向的那家应显示 `⚠︎停用`；重新启用立即出现余额；重启后停用集合仍在；`今日` 数字不随开关变化。
 - **不要**靠覆盖率衡量进度。
 
 ## 提交前

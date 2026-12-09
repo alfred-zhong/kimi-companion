@@ -36,7 +36,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let settings = SettingsStore(fallbackProvider: fallbackProvider)
         self.settingsStore = settings
         let sessionRotator = OpenCodeSessionRotator()
-        state.setSelectedProvider(settings.selectedProvider)
+        // 停用集合先落进 AppState（首 tick 的抓取集合与首次渲染都读它）；
+        // 显式模式下若持久化的选择已被停用，自愈到第一个仍启用的 provider（ADR-0020）。
+        state.setEnabledProviders(settings.enabledProviders)
+        var initialSelection = settings.selectedProvider
+        if !settings.autoEnabled,
+           !settings.enabledProviders.contains(initialSelection),
+           let firstEnabled = settings.enabledProviders.first {
+            initialSelection = firstEnabled
+            settings.selectedProvider = firstEnabled
+        }
+        state.setSelectedProvider(initialSelection)
         // 自动模式：只有真读到 config 才解析；读不到就等第一次 tick 落 `?kimi`，避免闪一下 `⚠︎模型`。
         if case .loaded(let cfg) = initialConfig {
             state.setAutoEnabled(settings.autoEnabled, defaultModel: cfg.defaultModel)
@@ -57,6 +67,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             intervalSeconds: settings.intervalSeconds.seconds
         )
         self.refreshController = controller
+        // 菜单显式选择与「停用当前展示项」的自愈改选都经这里落盘（ADR-0020）。
+        controller.onSelectionChanged = { [weak settings] pid in
+            settings?.selectedProvider = pid
+        }
 
         let guard_ = SleepGuard(state: state)
         self.sleepGuard = guard_
@@ -64,6 +78,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let settingsCtrl = SettingsWindowController(
             onIntervalChange: { [weak controller] newInterval in
                 controller?.intervalSeconds = newInterval.seconds
+            },
+            onProvidersChange: { [weak settings, weak controller] in
+                // SwiftUI 的 toggle action 在主线程；这里不引入额外跳转，保证标题/菜单立即重绘。
+                MainActor.assumeIsolated {
+                    guard let settings else { return }
+                    controller?.updateEnabledProviders(settings.enabledProviders)
+                }
             }
         )
         self.settingsController = settingsCtrl
@@ -77,9 +98,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 settingsCtrl?.show(store: settings)
             },
             onSelectProvider: { [weak settings, weak controller] pid in
-                // 显式选择即退出「自动」（ADR-0013）。
+                // 显式选择即退出「自动」（ADR-0013）；选中值由 controller 统一落盘。
                 settings?.autoEnabled = false
-                settings?.selectedProvider = pid
                 controller?.selectProvider(pid)
             },
             onSelectAuto: { [weak settings, weak controller] in

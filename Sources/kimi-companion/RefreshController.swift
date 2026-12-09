@@ -20,6 +20,9 @@ public final class AppState: ObservableObject, @unchecked Sendable {
     @Published public private(set) var autoEnabled: Bool = false
     /// 自动解析失败的原因；解析成功或关闭自动时为 nil。
     @Published public private(set) var autoFailure: MenuBarAutoFailure?
+    /// 参与抓取与菜单展示的已启用 provider（按 `ProviderID.supported` 相对顺序）。
+    /// 停用项的余额状态不保留、菜单不渲染（ADR-0020）。
+    @Published public private(set) var enabledProviders: [ProviderID] = ProviderID.supported
 
     /// 最近一次**可读** config 的 `default_model`（configMissing 的 tick 不覆盖它）；
     /// 用户点「自动」时据此立即解析，不必等下一个 tick。
@@ -39,6 +42,19 @@ public final class AppState: ObservableObject, @unchecked Sendable {
         lastDefaultModel = outcome.defaultModel
         sawDefaultModel = true
         if autoEnabled { applyAutoResolution(defaultModel: outcome.defaultModel) }
+    }
+
+    /// 更新已启用集合。自动模式下顺带按最近一次 `default_model` 重新解析——
+    /// 停用/启用会直接改变「解析出的 provider 还能不能展示」。
+    public func setEnabledProviders(_ providers: [ProviderID]) {
+        if self.enabledProviders != providers {
+            self.enabledProviders = providers
+            // 停用即丢弃旧状态：重新启用时从 `···` 开始，不把几小时前的数字当成本次读数。
+            let kept = balances.filter { providers.contains($0.key) }
+            if kept != balances { self.balances = kept }
+        }
+        guard autoEnabled, sawDefaultModel else { return }
+        applyAutoResolution(defaultModel: lastDefaultModel)
     }
 
     public func setDaily(_ snap: DailyUsageSnapshot?) {
@@ -75,6 +91,13 @@ public final class AppState: ObservableObject, @unchecked Sendable {
     private func applyAutoResolution(defaultModel: String?) {
         switch MenuBarSelection.resolveAuto(fromDefaultModel: defaultModel) {
         case .provider(let pid):
+            // 匹配上了但被停用：不换源、不假装未匹配，给出「已停用」这个具体原因（ADR-0020）。
+            guard enabledProviders.contains(pid) else {
+                let failure = MenuBarAutoFailure.disabledProvider(pid)
+                if autoFailure != failure { autoFailure = failure }
+                if selectedProvider != .unknown { selectedProvider = .unknown }
+                return
+            }
             if autoFailure != nil { autoFailure = nil }
             if selectedProvider != pid { selectedProvider = pid }
         case .failure(let failure):
@@ -96,6 +119,9 @@ public final class RefreshController: @unchecked Sendable {
     public let dailySource: DailyUsageSource
     public let state: AppState
     public var intervalSeconds: TimeInterval
+    /// 选择被服务端/偏好开关改动时的持久化回调（菜单显式选择走同一路径）。
+    /// 只在主线程被调用；默认 no-op，测试不必接。
+    public var onSelectionChanged: ((ProviderID) -> Void)?
 
     public init(
         balanceSource: BalanceSource,
@@ -111,7 +137,10 @@ public final class RefreshController: @unchecked Sendable {
 
     public func tick() async {
         let now = Date()
-        let balanceCapture = await balanceSource.capture(now: now)
+        // 抓取集合在主线程快照一次；回包落地时再按当时的集合过滤（见 `balanceOutcome`），
+        // 避免 tick 途中被停用的 provider 又把结果显示回来。
+        let enabled = await MainActor.run { self.state.enabledProviders }
+        let balanceCapture = await balanceSource.capture(now: now, enabledProviders: enabled)
         let dailyCapture = await dailySource.capture(now: now)
         await MainActor.run {
             self.state.applyBalance(self.balanceOutcome(for: balanceCapture))
@@ -120,7 +149,8 @@ public final class RefreshController: @unchecked Sendable {
     }
 
     public func refreshBalance() async {
-        let capture = await balanceSource.capture(now: Date())
+        let enabled = await MainActor.run { self.state.enabledProviders }
+        let capture = await balanceSource.capture(now: Date(), enabledProviders: enabled)
         await MainActor.run {
             self.state.applyBalance(self.balanceOutcome(for: capture))
         }
@@ -134,10 +164,37 @@ public final class RefreshController: @unchecked Sendable {
     }
 
     /// 用户从菜单显式选择菜单栏 provider：同时退出「自动」（ADR-0013）。
+    /// 只接受已启用的 provider；调用即持久化（`onSelectionChanged`）。
     @MainActor
     public func selectProvider(_ provider: ProviderID) {
+        guard state.enabledProviders.contains(provider) else { return }
         state.setAutoEnabled(false)
         state.setSelectedProvider(provider)
+        onSelectionChanged?(provider)
+    }
+
+    /// 偏好开关变化后的唯一入口（ADR-0020）：
+    /// - 更新已启用集合（自动模式下会立刻重新解析 `default_model`）；
+    /// - 显式模式下，若当前选择已不可用，改选「刚启用的那个」，没有则按 `supported` 顺序取第一个；
+    /// - 有新启用的 provider 时立即抓一次余额（不等下个 tick）。
+    @MainActor
+    public func updateEnabledProviders(_ providers: [ProviderID]) {
+        let enabled = ProviderID.supported.filter { providers.contains($0) }
+        let previous = state.enabledProviders
+        let newlyEnabled = enabled.filter { !previous.contains($0) }
+
+        state.setEnabledProviders(enabled)
+
+        if !state.autoEnabled, !enabled.contains(state.selectedProvider) {
+            if let next = newlyEnabled.last ?? enabled.first {
+                state.setSelectedProvider(next)
+                onSelectionChanged?(next)
+            }
+        }
+
+        if !newlyEnabled.isEmpty {
+            Task { @MainActor in await self.refreshBalance() }
+        }
     }
 
     /// 用户从菜单选择「自动」：立即按最近一次可读的 `default_model` 解析。
@@ -150,7 +207,8 @@ public final class RefreshController: @unchecked Sendable {
     /// 也绝不改变 `selectedProvider`（网络抖动不能覆盖用户的显式选择）。
     private func balanceOutcome(for capture: BalanceCapture) -> BalanceRefreshOutcome {
         var merged: [ProviderID: ProviderBalanceState] = [:]
-        for pid in ProviderID.supported {
+        // 只推进**此刻**仍启用的 provider：抓取途中被停用的回包直接丢弃，停用项的状态也从字典里消失。
+        for pid in state.enabledProviders {
             merged[pid] = ProviderBalanceState.advanced(
                 provider: pid,
                 previous: state.balances[pid],

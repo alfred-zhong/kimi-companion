@@ -4,6 +4,7 @@
 
 ### 新增特性
 
+- 偏好设置新增每个 Provider 的启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查，下拉菜单 section 与「菜单栏显示」条目一并消失；全部关闭时菜单栏显示 `—`。停用只影响余额侧，今日用量仍是全部会话的合并口径。关掉当前展示的 Provider 会自动改选第一个仍启用的；「自动」解析到停用项时显示 `⚠︎停用`，不换源（决策见 `docs/adr/0020-provider-enablement.md`）。
 - 新增第四个 Provider `CommandCode`（Command Code 订阅套餐）：与 `OpenCode Go` 同形，5 小时 / 每周 / 每月三窗口的已用百分比进度条，状态栏形如 `0%`；只展示百分比、不展示美元金额。数据取自 `/alpha/billing/credits`（硬依赖）、`/alpha/billing/subscriptions` 与 `/alpha/usage/summary`，三个请求并发。三处刻意的处理（决策见 `docs/adr/0019-command-code-alpha-quota.md`）：窗口上限**随所用模型浮动**，一律用响应里的 `cap` 算百分比而非硬编码；月度窗口服务端不下发，额度由「剩余 + 本账期已花」推导；全局 `limited` 不是限流信号，只认每个窗口自己的 `exceeded`。后两个端点失败时各自降级——月度窗退化成 `月度 · 用量统计不可用` 说明行，或保留进度条但没有重置倒计时，5 小时 / 每周窗口不受影响。菜单栏同时显示该 Provider 的品牌 logo：官方 favicon 是不透明圆角方块，直接当 template image 会糊成实心块，故新增 `Tools/make-provider-logo.swift` 从官方图标里提取白色线条、丢底色后生成 `provider_commandcode@2x/@3x.png`。
 - OpenCode Go 段末尾新增「更换 OpenCode Go session 标识」：纯手动点一下，生成新 UUID 写回 kimi-code 配置里的 `x-opencode-session`（只改这一个键、原子替换、不备份），弹窗展示旧值 → 新值、新值自动复制到剪贴板，菜单项后缀显示上次更换时间（决策见 `docs/adr/0018-rotate-opencode-session-header.md`）。
 - macOS 菜单栏常驻 app，`LSUIElement`，无 Dock 图标；菜单栏展示选中 Provider 的余额 / 配额，左侧渲染该 Provider 的品牌 logo（template 图，跟随菜单栏明暗自动着色；未知 Provider 不借用别家 logo，只显示文字）。

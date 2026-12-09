@@ -40,3 +40,4 @@
 ## Amendments
 
 - 2026-11-25（[0013](0013-auto-menubar-provider.md)）：新增用户显式开启的「自动」模式，每 tick 按 `default_model` 解析菜单栏展示的 provider。本文否决的是**无条件**持续跟随；自动模式下读数跳变是用户主动选择的结果，且抓取失败仍绝不换源，因此本文其余结论（默认显式选择、失败不自动切换、`selectedProvider` 不被采集结果改写）继续成立。
+- 2026-12-09（[0020](0020-provider-enablement.md)）：改写来源增加**偏好设置里的 Provider 开关**。停用当前展示项属于用户动作，此时立即改选第一个仍启用的 provider 并持久化，不算「自动切换」；抓取失败 / 健康度仍然绝不改变 `selectedProvider`。`selectedProvider` 的含义与持久化方式不变。

@@ -75,12 +75,16 @@ public enum MenuBarAutoFailure: Equatable, Sendable {
     case missingDefaultModel
     /// 无法匹配任何受支持 provider；关联值是 `default_model` 的前缀（值里没有 `/` 时为整串）。
     case unmatched(String)
+    /// 前缀匹配到了受支持 provider，但它在偏好设置里被停用了（ADR-0020）。
+    /// 与 `.unmatched` 分开：模型归属是事实，失败原因是「已停用」而不是「认不出」。
+    case disabledProvider(ProviderID)
 
     /// 拼在子菜单「自动（跟随默认模型」之后的说明（前导 ` · `）。
     public var menuSuffix: String {
         switch self {
         case .missingDefaultModel: return " · 未设置 default_model"
         case .unmatched(let raw): return " · 未匹配 \"\(raw)\""
+        case .disabledProvider(let pid): return " · \"\(pid.displayName)\" 已停用"
         }
     }
 }

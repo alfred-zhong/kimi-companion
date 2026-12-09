@@ -2,6 +2,24 @@
 
 macOS 菜单栏常驻 app：展示第三方 Provider 的余额 / 配额，并把全部会话的模型用量合并成一份。
 
+## Provider
+
+**受支持 Provider**:
+本 app 实现了抓取与展示的第三方服务商全集（`DeepSeek` / `OpenCode Go` / `CommandCode` / `Kimi`），编译期固定，不随用户开关变化。
+_Avoid_: 可用 Provider（把「实现了」与「用户启用了」混为一谈）
+
+**已启用 Provider**:
+用户在偏好设置里打开开关、参与余额 / 配额抓取与菜单展示的受支持 Provider 子集；缺省是全集。
+_Avoid_: 支持的 Provider（那是编译期全集）、选中的 Provider（那是菜单栏正在展示的那一个）
+
+**停用**:
+用户在偏好设置里关闭某个 Provider 的开关；停用项不抓取、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里，但今日用量仍按合并口径计入。
+_Avoid_: 关闭（口语，容易与关闭菜单 / 窗口混淆）、移除（暗示数据被删除）
+
+**菜单栏展示 Provider**:
+菜单栏当前展示其余额 / 配额的那一个已启用 Provider；由用户在「菜单栏显示」里显式选择，或由「自动」按 `default_model` 解析。
+_Avoid_: 当前 Provider（没说清是展示、抓取还是用量来源）
+
 ## OpenCode Go
 
 **Session 标识**:

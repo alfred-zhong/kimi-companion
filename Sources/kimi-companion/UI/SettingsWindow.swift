@@ -9,6 +9,8 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     static let autoKey = "menuBarAuto"
     static let cleanupKeepCountKey = "cleanupKeepCount"
     static let cleanupRetentionDaysKey = "cleanupRetentionDays"
+    /// 被停用的 provider（rawValue 数组）。键不存在 / 空数组 = 全部启用（ADR-0020）。
+    static let disabledProvidersKey = "disabledProviders"
     /// 上一次「更换 OpenCode Go session 标识」的时间（ADR-0018）；
     /// 只用于菜单项后缀，不参与任何判定。
     static let lastOpenCodeSessionRotationKey = "opencodeSessionLastRotated"
@@ -34,6 +36,32 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// 默认关闭；新装仍走「按 `default_model` 推导一次的显式选择」。
     @Published public var autoEnabled: Bool {
         didSet { defaults.set(autoEnabled, forKey: Self.autoKey) }
+    }
+
+    /// 被停用的 provider（ADR-0020）。停用 = 不抓取、不出现在菜单与「菜单栏显示」里；
+    /// 默认全启用，键不存在时不凭空写盘。
+    @Published public var disabledProviders: Set<ProviderID> {
+        didSet {
+            defaults.set(disabledProviders.map(\.rawValue).sorted(), forKey: Self.disabledProvidersKey)
+        }
+    }
+
+    /// 参与抓取与展示的已启用 provider（按 `ProviderID.supported` 相对顺序）。
+    public var enabledProviders: [ProviderID] {
+        ProviderID.supported.filter { !disabledProviders.contains($0) }
+    }
+
+    public func isEnabled(_ provider: ProviderID) -> Bool {
+        !disabledProviders.contains(provider)
+    }
+
+    /// 偏好面板开关的唯一写入口。
+    public func setEnabled(_ enabled: Bool, for provider: ProviderID) {
+        if enabled {
+            disabledProviders.remove(provider)
+        } else {
+            disabledProviders.insert(provider)
+        }
     }
 
     /// 每个工作区保留最近 N 个 session（清理用）。
@@ -84,6 +112,15 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         // 键不存在时默认关闭自动，且不凭空写盘（与 provider 键同款纪律）。
         self.autoEnabled = defaults.bool(forKey: Self.autoKey)
 
+        // 停用集合：缺省为空 = 全启用；未知 rawValue / 已不在 supported 里的值读取时忽略，
+        // 但初始化不写盘——沿用「键不存在时不自愈」的纪律，等用户动开关时再收敛。
+        let disabledRaw = defaults.stringArray(forKey: Self.disabledProvidersKey) ?? []
+        self.disabledProviders = Set(
+            disabledRaw
+                .compactMap(ProviderID.init(rawValue:))
+                .filter { ProviderID.supported.contains($0) }
+        )
+
         // `integer(forKey:)` 对「从未设置」与「显式存 0」返回同一个 0，而 0 是保留天数的合法值
         // （不限天数）—— 因此必须区分「键不存在」与「值是 0」。
         let keep = defaults.object(forKey: Self.cleanupKeepCountKey) as? Int
@@ -107,10 +144,15 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let onIntervalChange: (RefreshInterval) -> Void
+    private let onProvidersChange: () -> Void
     private weak var statusBar: StatusBarController?
 
-    public init(onIntervalChange: @escaping (RefreshInterval) -> Void) {
+    public init(
+        onIntervalChange: @escaping (RefreshInterval) -> Void,
+        onProvidersChange: @escaping () -> Void = {}
+    ) {
         self.onIntervalChange = onIntervalChange
+        self.onProvidersChange = onProvidersChange
     }
 
     public func attachStatusBar(_ bar: StatusBarController) {
@@ -128,11 +170,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             onIntervalChange: { [weak self] interval in
                 self?.onIntervalChange(interval)
                 self?.statusBar?.restartTimer()
+            },
+            onProvidersChange: { [weak self] in
+                self?.onProvidersChange()
             }
         )
         let host = NSHostingController(rootView: view)
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 210),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 420),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -160,6 +205,17 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 private struct SettingsView: View {
     @ObservedObject var store: SettingsStore
     let onIntervalChange: (RefreshInterval) -> Void
+    let onProvidersChange: () -> Void
+
+    private func enabledBinding(for provider: ProviderID) -> Binding<Bool> {
+        Binding(
+            get: { store.isEnabled(provider) },
+            set: { newValue in
+                store.setEnabled(newValue, for: provider)
+                onProvidersChange()
+            }
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -176,6 +232,17 @@ private struct SettingsView: View {
                     onIntervalChange(newValue)
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Provider").font(.headline)
+                ForEach(ProviderID.supported, id: \.self) { provider in
+                    Toggle(provider.displayName, isOn: enabledBinding(for: provider))
+                        .toggleStyle(.switch)
+                }
+            }
+            Text("关闭后不再抓取该 provider 的余额 / 配额，也不再出现在下拉菜单与「菜单栏显示」里。今日用量是合并口径，不受影响。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Text("工作区保留数").frame(width: 96, alignment: .leading)
                 Stepper(
@@ -204,6 +271,6 @@ private struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(20)
-        .frame(width: 420, height: 210, alignment: .topLeading)
+        .frame(width: 420, height: 420, alignment: .topLeading)
     }
 }

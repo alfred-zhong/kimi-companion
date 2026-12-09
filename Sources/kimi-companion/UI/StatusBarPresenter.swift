@@ -16,8 +16,10 @@ public enum StatusBarPresenter {
     public struct Inputs: Sendable {
         public let configMissing: Bool
         /// 菜单栏展示哪个 provider 的值：显式选择，或「自动」模式下解析出的 provider；
-        /// 自动解析失败时为 `.unknown`（渲染成 `⚠︎模型`）。
+        /// 自动解析失败时为 `.unknown`（渲染成 `⚠︎模型` / `⚠︎停用`）。
         public let selectedProvider: ProviderID
+        /// 参与展示的已启用 provider（ADR-0020）。缺省为全部受支持 = 与开关引入前的行为一致。
+        public let enabledProviders: [ProviderID]
         /// provider → 余额状态；缺键按「尚未采集」处理。
         public let balances: [ProviderID: ProviderBalanceState]
         public let daily: DailyUsageSnapshot?
@@ -33,6 +35,7 @@ public enum StatusBarPresenter {
         public init(
             configMissing: Bool = false,
             selectedProvider: ProviderID = .deepseek,
+            enabledProviders: [ProviderID] = ProviderID.supported,
             balances: [ProviderID: ProviderBalanceState] = [:],
             daily: DailyUsageSnapshot? = nil,
             lastDailyError: String? = nil,
@@ -43,6 +46,8 @@ public enum StatusBarPresenter {
         ) {
             self.configMissing = configMissing
             self.selectedProvider = selectedProvider
+            // 归一化为「supported 相对顺序 + 只含受支持项」，渲染层不必再防重 / 防 `.unknown`。
+            self.enabledProviders = ProviderID.supported.filter { enabledProviders.contains($0) }
             self.balances = balances
             self.daily = daily
             self.lastDailyError = lastDailyError
@@ -190,7 +195,8 @@ public enum StatusBarPresenter {
     // MARK: - renderTitle
 
     /// 菜单栏标题优先级链：
-    /// `configMissing("?kimi") > 自动解析失败(⚠︎模型) > 选中 provider 的余额 > 选中 provider 的失败(⚠︎<短标签>) > "···"`。
+    /// `configMissing("?kimi") > 自动解析失败(⚠︎模型 / ⚠︎停用) > 显式选中项不可用("—") >
+    /// 选中 provider 的余额 > 选中 provider 的失败(⚠︎<短标签>) > "···"`（ADR-0020 增加 `—` 与 `⚠︎停用`）。
     ///
     /// **只看选中 provider**：另一个 provider 的状态再糟也不影响菜单栏，网络抖动更不会把菜单栏
     /// 自动切到另一个 provider（ADR-0005）。「自动」解析失败时选中值是 `.unknown`（ADR-0013），
@@ -211,7 +217,16 @@ public enum StatusBarPresenter {
 
         if inputs.selectedProvider == .unknown {
             // 「自动」解析失败：没有 provider 可展示，也不借用任何一家的读数 / logo。
+            // 已停用是具体的失败原因，与「模型认不出」分开标注（ADR-0020）。
+            if case .disabledProvider(_)? = inputs.autoFailure {
+                return NSAttributedString(string: "\(logoTextGap)⚠︎停用")
+            }
             return NSAttributedString(string: "\(logoTextGap)⚠︎模型")
+        }
+
+        // 显式模式下没有任何可展示的已启用 provider（全停用）：中性空态，不借别家的读数。
+        guard inputs.enabledProviders.contains(inputs.selectedProvider) else {
+            return NSAttributedString(string: "\(logoTextGap)—")
         }
 
         let state = inputs.balance(for: inputs.selectedProvider)
@@ -305,7 +320,8 @@ public enum StatusBarPresenter {
 
     /// 弹出菜单。
     ///
-    /// 结构（`ProviderID.supported` 每个 provider 的 section 永远都在，选中者置顶；用量只有**一份合并**的，不按 provider 分）：
+    /// 结构（只渲染**已启用** provider 的 section，选中者置顶；全停用时用一行说明替代；
+    /// 用量只有**一份合并**的，不按 provider 分，ADR-0020）：
     /// ```
     /// DeepSeek                 ← 菜单栏显示的那个
     ///   余额 ¥65.92 [⚠]
@@ -337,9 +353,16 @@ public enum StatusBarPresenter {
     public static func renderMenu(_ inputs: Inputs, now: Date = Date()) -> [MenuItemSpec] {
         var items: [MenuItemSpec] = []
 
-        for (index, pid) in orderedProviders(selected: inputs.selectedProvider).enumerated() {
-            if index > 0 { items.append(.separator) }
-            items.append(contentsOf: providerSection(pid, inputs, now: now))
+        if inputs.enabledProviders.isEmpty {
+            // 全停用：不渲染任何 provider section，用一行说明替代（仍保留合并用量块）。
+            items.append(MenuItemSpec(title: "所有 provider 已停用，可在偏好设置中启用", enabled: false))
+        } else {
+            for (index, pid) in orderedProviders(
+                selected: inputs.selectedProvider, enabled: inputs.enabledProviders
+            ).enumerated() {
+                if index > 0 { items.append(.separator) }
+                items.append(contentsOf: providerSection(pid, inputs, now: now))
+            }
         }
 
         // 全部 provider section 之后、菜单栏选择之前：一份合并的用量块。
@@ -359,7 +382,8 @@ public enum StatusBarPresenter {
             title: "自动（跟随默认模型\(autoSuffix)）\(inputs.autoEnabled ? " ✓" : "")",
             action: .selectAuto
         )]
-        sub += ProviderID.supported.map { pid in
+        // 停用的 provider 不出现在选择器里：选一个不可能展示的项只会制造隐性状态（ADR-0020）。
+        sub += inputs.enabledProviders.map { pid in
             MenuItemSpec(
                 title: "\(pid.displayName)\(!inputs.autoEnabled && inputs.selectedProvider == pid ? " ✓" : "")",
                 action: .selectProvider,
@@ -383,10 +407,14 @@ public enum StatusBarPresenter {
     }
 
     /// provider section 的展示顺序：选中的置顶，其余保持 `ProviderID.supported` 的相对顺序。
-    /// 选中值不在 `supported` 里（`SettingsStore` 会自愈，正常不会出现）时退化为 `supported` 原序。
-    static func orderedProviders(selected: ProviderID) -> [ProviderID] {
-        guard ProviderID.supported.contains(selected) else { return ProviderID.supported }
-        return [selected] + ProviderID.supported.filter { $0 != selected }
+    /// 只排已启用项；选中值不在已启用集合里（全停用 / 自动失败）时退化为已启用项原序。
+    static func orderedProviders(
+        selected: ProviderID,
+        enabled: [ProviderID] = ProviderID.supported
+    ) -> [ProviderID] {
+        let order = ProviderID.supported.filter { enabled.contains($0) }
+        guard order.contains(selected) else { return order }
+        return [selected] + order.filter { $0 != selected }
     }
 
     /// 单个 provider 的 section：header（只有 provider 名，不带模型名）+ 余额 / 配额行。

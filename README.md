@@ -9,7 +9,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
   - OpenCode Go → `16%`（5h 滚动窗口已用百分比）
   - Kimi → `¥49.59`（开放平台可用余额，CNY）
   - 自动 → 按 `config.toml` 的 `default_model` 解析出上述某个 Provider（解析不出显示 `⚠︎模型`）
-- 弹出菜单（每个 Provider 的 section 永远都在；菜单栏显示的那个置顶，其余按 DeepSeek → OpenCode Go → CommandCode → Kimi 相对顺序）：
+- 弹出菜单（只列**已启用**的 Provider；菜单栏显示的那个置顶，其余按 DeepSeek → OpenCode Go → CommandCode → Kimi 相对顺序；全部停用时用一行说明替代）：
   - `DeepSeek`：余额行
   - `OpenCode Go`：5h / 7d / 月度三窗口进度条行（各自重置倒计时），段末可手动「更换 OpenCode Go session 标识」
   - `Kimi`：余额行
@@ -22,7 +22,8 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
   - `退出`
 - 自动定时刷新，默认 60s，可在偏好面板调为 30 / 60 / 120s；每次刷新实时查询 Provider 并**增量**读取会话日志，无磁盘缓存。
 - 「更换 OpenCode Go session 标识」：纯手动，点一下就把 `~/.kimi-code/config.toml` 里 `[providers."OpenCode Go".custom_headers].x-opencode-session` 换成新的 UUIDv4（只改这一个键、文本原位替换、`.tmp` 原子写、不备份），弹窗展示旧值 → 新值并自动复制新值到剪贴板；菜单项后缀显示上次更换时间。写入失败时给具体中文原因并保证原文件不动；结果提示「若桌面端未生效，请重启 Kimi Code」。桌面端运行时可能在重写该文件，竞争窗口靠「写前二次读」收窄（决策见 `docs/adr/0018-rotate-opencode-session-header.md`）。
-- 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`。下拉菜单给出可照抄去改配置的中文说明。
+- 偏好面板为每个 Provider 提供启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里；全部关闭时菜单栏显示 `—`。今日用量是全部会话的合并口径，**不受开关影响**（决策见 `docs/adr/0020-provider-enablement.md`）。
+- 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`，解析到已停用的 Provider 时显示 `⚠︎停用`。下拉菜单给出可照抄去改配置的中文说明。
 
 ## 清理 session 文件
 
@@ -134,7 +135,7 @@ open build/kimi-companion.app
 swift run kimi-companion --self-check
 ```
 
-输出 `[self-check] OK (全部通过)` 即表示全部断言通过（余额与配额的响应解码、格式化、用量合并口径与去重、增量读取契约、tick 状态机、自动模式解析与跟随、菜单与状态栏渲染、休眠守护路径、清理策略与产物修剪）。**不做任何真实网络请求**，也不触碰真实 UI。
+输出 `[self-check] OK (全部通过)` 即表示全部断言通过（余额与配额的响应解码、格式化、用量合并口径与去重、增量读取契约、tick 状态机、自动模式解析与跟随、Provider 启用开关、菜单与状态栏渲染、休眠守护路径、清理策略与产物修剪）。**不做任何真实网络请求**，也不触碰真实 UI。
 
 ## 切换菜单栏展示的 Provider
 
@@ -143,8 +144,21 @@ swift run kimi-companion --self-check
 - 选中的 Provider 的 section 会移到下拉菜单**最上面**（其余保持 DeepSeek → OpenCode Go → CommandCode → Kimi 的相对顺序），下次打开菜单即可看到。「菜单栏显示 ▸」子菜单本身仍按固定顺序排列，不跟着置顶（否则每次点完条目都会跳位）。
 - 选择会持久化到 UserDefaults，重启后保持。
 - **首次运行**时按 `config.toml` 的 `default_model` 前缀推导一次初值（推导不出则用 `DeepSeek`）；此后由你的显式选择（或「自动」模式）决定。
-- 「自动」模式每个刷新周期按 `default_model` 重新解析，在 kimi-code 里换了默认模型后菜单栏会跟着换；解析不出（未设置、或指向本 app 不支持的 Provider，例如 first-party `managed:kimi-code`）时菜单栏显示 `⚠︎模型`，菜单里给出未匹配的前缀，**不会**退回某个 Provider 顶替。选任一 Provider 即退出自动。
+- 「自动」模式每个刷新周期按 `default_model` 重新解析，在 kimi-code 里换了默认模型后菜单栏会跟着换；解析不出（未设置、或指向本 app 不支持的 Provider，例如 first-party `managed:kimi-code`）时菜单栏显示 `⚠︎模型`，菜单里给出未匹配的前缀，**不会**退回某个 Provider 顶替。解析到已停用的 Provider 时显示 `⚠︎停用`，同样不换源。选任一 Provider 即退出自动。
 - 某个 Provider 抓取失败**不会**把菜单栏自动切到其他 Provider；菜单栏只会显示失败短标签，其他 Provider 的 section 仍然正常显示自己的数据。
+- 「菜单栏显示 ▸」只列**已启用**的 Provider；停用项要回偏好设置重新打开。
+
+## 启用 / 停用 Provider
+
+偏好面板的「Provider」小节为每个受支持 Provider 提供开关，默认全开。关闭后：
+
+- 不再抓取它的余额 / 配额，也不做凭据检查（全部关闭时一条 Provider 请求都不发）；
+- 下拉菜单里它的 section、「菜单栏显示 ▸」里的条目、OpenCode Go 的「更换 session 标识」一并消失；
+- 关掉当前展示的那个时，菜单栏立即改选第一个仍启用的 Provider；全部关闭时显示 `—`；
+- 重新启用后立即抓一次余额；重启后停用集合保持不变；
+- **今日用量与最近 N 次性能不受影响**——它们是全部会话的合并口径，不按 Provider 拆分。
+
+决策见 `docs/adr/0020-provider-enablement.md`。
 
 ## 已知限制
 
@@ -178,3 +192,4 @@ swift run kimi-companion --self-check
 - `0010-disable-opencode-go.md` — 为什么曾把 OpenCode Go 从 `supported` 摘掉（实现保留），以及恢复启用的方式
 - `0011-deepseek-pricing-period.md` — DeepSeek 峰谷计价的菜单栏 / 菜单标记
 - `0012-selected-provider-first-in-menu.md` — 为什么菜单里把选中的 Provider 置顶，而选择器子菜单保持固定顺序
+- `0020-provider-enablement.md` — 为什么偏好设置里要有 Provider 启用开关，以及停用 / 全停用 / 自动模式的边界

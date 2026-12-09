@@ -40,3 +40,4 @@
 ## Amendments
 
 - 2026-11-25（[0013](0013-auto-menubar-provider.md)）：「菜单栏显示」新增第一项「自动」，子菜单固定顺序变为「自动 + `ProviderID.supported`」。自动模式下置顶对象是每 tick 解析出的 provider；解析失败时选中值为 `.unknown`，按本文既有的退化规则回落 `ProviderID.supported` 原序。
+- 2026-12-09（[0020](0020-provider-enablement.md)）：排序只在**已启用** provider 内进行。`ProviderID.supported` 仍决定相对顺序，但停用项不再占 section，也不再出现在「菜单栏显示 ▸」；全部停用时 section 位置换成一行说明。

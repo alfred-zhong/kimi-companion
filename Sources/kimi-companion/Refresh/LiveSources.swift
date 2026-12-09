@@ -2,8 +2,9 @@ import Foundation
 
 /// 生产 `BalanceSource`：持有 config 读取 + HTTP 客户端。
 ///
-/// 内部对**每个 provider 独立跑一遍**：凭据来源判定 → 凭据检查 → fetch。
-/// 一个 provider 的失败绝不短路另一个，产出恒为「`ProviderID.supported` 每个都有键」的完整事实。
+/// 内部对**每个已启用 provider 独立跑一遍**：凭据来源判定 → 凭据检查 → fetch。
+/// 一个 provider 的失败绝不短路另一个，产出恒为「已启用项每个都有键」的完整事实。
+/// 停用项完全不参与：不查凭据、不发请求（ADR-0020）。
 public struct LiveBalanceSource: BalanceSource {
     public let config: KimiConfigSource
     public let http: HTTPClient
@@ -13,18 +14,29 @@ public struct LiveBalanceSource: BalanceSource {
         self.http = http
     }
 
-    public func capture(now: Date) async -> BalanceCapture {
+    public func capture(now: Date, enabledProviders: [ProviderID]) async -> BalanceCapture {
+        // 顺序固定回 `supported` 相对顺序，便于断言与日志阅读；集合本身由偏好开关决定。
+        let enabled = ProviderID.supported.filter { enabledProviders.contains($0) }
         switch config.load() {
         case .unreadable(let reason):
-            return .allFailed(.configUnreadable(reason), now: now)
+            return .allFailed(.configUnreadable(reason), providers: enabled, now: now)
         case .malformed:
-            return .allFailed(.configUnreadable("config.toml 解析失败"), now: now)
+            return .allFailed(.configUnreadable("config.toml 解析失败"), providers: enabled, now: now)
         case .loaded(let cfg):
+            // 全部停用：config 仍然读（`default_model` / `?kimi` 需要），但一条 provider 请求都不发。
+            guard !enabled.isEmpty else {
+                return BalanceCapture(
+                    perProvider: [:],
+                    configMissing: false,
+                    defaultModel: cfg.defaultModel,
+                    capturedAt: now
+                )
+            }
             let creds = TomlCredentialSource(config: cfg)
-            // 三个 provider 并发抓：单个 provider 的失败仍被 `captureOne` 收敛成 `ProviderCapture(failure:)`，
+            // 已启用项并发抓：单个 provider 的失败仍被 `captureOne` 收敛成 `ProviderCapture(failure:)`，
             // 互不影响；并发只是让「最慢的一个」不再把其余请求串行拖长（moonshot 的 TLS 握手实测最慢）。
             let perProvider = await withTaskGroup(of: (ProviderID, ProviderCapture).self) { group in
-                for pid in ProviderID.supported {
+                for pid in enabled {
                     group.addTask {
                         (pid, await captureOne(pid, cfg: cfg, creds: creds))
                     }

@@ -18,7 +18,8 @@ public enum SnapshotError: Error, Sendable, Equatable {
 /// `BalanceSource` 只负责采集，不决定状态迁移：每个 provider 各带一份结果，
 /// `RefreshController` 再逐 provider 推进 `AppState`。
 public struct BalanceCapture: Sendable {
-    /// `ProviderID.supported` 全部有键；缺键按 `.providerMissing` 处理。
+    /// 本次参与采集的**已启用** provider 全部有键；缺键按 `.providerMissing` 处理。
+    /// 停用的 provider 不出现（`RefreshController` 也不会替它推进状态，ADR-0020）。
     public let perProvider: [ProviderID: ProviderCapture]
     /// config.toml 不可读 / 非法 → 全局降级，菜单栏显示 `?kimi`。
     public let configMissing: Bool
@@ -42,10 +43,16 @@ public struct BalanceCapture: Sendable {
         perProvider[provider] ?? ProviderCapture(failure: .providerMissing)
     }
 
-    /// 一次采集里全部 provider 都是同一个失败原因（config.toml 级失败）。
-    public static func allFailed(_ failure: ProviderFailure, now: Date, defaultModel: String? = nil) -> BalanceCapture {
+    /// 一次采集里全部**已启用** provider 都是同一个失败原因（config.toml 级失败）。
+    /// 停用的 provider 不出现，也不带失败状态。
+    public static func allFailed(
+        _ failure: ProviderFailure,
+        providers: [ProviderID] = ProviderID.supported,
+        now: Date,
+        defaultModel: String? = nil
+    ) -> BalanceCapture {
         var out: [ProviderID: ProviderCapture] = [:]
-        for pid in ProviderID.supported { out[pid] = ProviderCapture(failure: failure) }
+        for pid in providers { out[pid] = ProviderCapture(failure: failure) }
         return BalanceCapture(perProvider: out, configMissing: true, defaultModel: defaultModel, capturedAt: now)
     }
 }
@@ -53,8 +60,9 @@ public struct BalanceCapture: Sendable {
 /// `BalanceSource`：对 `RefreshController` 暴露的一次余额采集 seam。
 ///
 /// 把 config 读取 + 凭据解析 + provider 路由 + HTTP + 错误文本化都封在实现里。
+/// `enabledProviders` 是本次要抓取的集合（由偏好开关决定，ADR-0020）；空集合 = 不发任何请求。
 public protocol BalanceSource: Sendable {
-    func capture(now: Date) async -> BalanceCapture
+    func capture(now: Date, enabledProviders: [ProviderID]) async -> BalanceCapture
 }
 
 /// 一次余额刷新后提交给 `AppState` 的完整显示状态，由 `RefreshController` 计算。

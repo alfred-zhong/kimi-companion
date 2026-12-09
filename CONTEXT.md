@@ -109,7 +109,7 @@ _Avoid_: 命中率、缓存率
 _Avoid_: 当前 Provider、默认 Provider、活跃 Provider
 
 **Provider Section**:
-下拉菜单里单个 Provider 的一段：header（只有 Provider 名）+ 余额行 / 配额进度条行。全部 Provider 的 section 永远都在；菜单栏显示的那个置顶，其余按 `ProviderID.supported` 的相对顺序排列。选择器子菜单（`菜单栏显示 ▸`）不跟着置顶，保持固定顺序以免条目跳位。
+下拉菜单里单个 Provider 的一段：header（只有 Provider 名）+ 余额行 / 配额进度条行。只为**已启用** Provider 渲染 section；菜单栏显示的那个置顶，其余按 `ProviderID.supported` 的相对顺序排列；全部停用时用一行说明替代。选择器子菜单（`菜单栏显示 ▸`）只列已启用项、不跟着置顶，保持固定顺序以免条目跳位。
 _Avoid_: 分组、卡片
 
 **Provider Failure**:

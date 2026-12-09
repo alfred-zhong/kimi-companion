@@ -40,3 +40,7 @@
 - 换默认模型后最多滞后一个刷新周期（30 / 60 / 120s）才切换；「立即刷新」可手动催一次。
 - 新增视觉词汇 `⚠︎模型`；`?kimi` 的语义不变（config 本身不可用）。
 - 新增持久化键 `menuBarAuto`；`selectedProvider` 的含义收窄为「最后一次显式选择」。
+
+## Amendments
+
+- 2026-12-09（[0020](0020-provider-enablement.md)）：废止本文「偏好面板不加开关：菜单是 provider 选择的唯一入口」一句。偏好设置新增每个 Provider 的启用开关；自动模式解析到**已停用**的 provider 时不再落到 `.unmatched`，而是新增 `MenuBarAutoFailure.disabledProvider(pid)`，菜单栏显示 `⚠︎停用`、自动项后缀 `· "DeepSeek" 已停用`，仍然不做任何兜底。其余结论（用户显式开启、每 tick 解析、抓取失败不换源、解析失败 `⚠︎模型`）继续成立。
