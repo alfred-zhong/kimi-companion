@@ -24,7 +24,7 @@
 
 ## Decision
 
-- **Keep Count 允许为 0**：`RetentionPolicy.keepCount` 的下限从 `1` 改为 `0`，偏好面板范围 `0…20`，默认仍为 `3`。`0` 只取消「每工作区保留最近 N 个」这道名额门槛；30 分钟活跃保护与 Retention Days **仍然生效**。判定仍是合取：`rank ≥ keepCount` ∧ `age ≥ 30 分钟` ∧（`retentionDays == 0` ∨ `ageDays ≥ retentionDays`）。
+- **Keep Count 允许为 0**：`RetentionPolicy.keepCount` 的下限从 `1` 改为 `0`，默认仍为 `3`。`0` 只取消「每工作区保留最近 N 个」这道名额门槛；30 分钟活跃保护与 Retention Days **仍然生效**。判定仍是合取：`rank ≥ keepCount` ∧ `age ≥ 30 分钟` ∧（`retentionDays == 0` ∨ `ageDays ≥ retentionDays`）。**（Amendments：偏好面板可用范围此后收紧为 `0…10`，Retention Days 档位改为 `0`（不限）/ `3` / `5` / `7` / `30`，默认仍为 `7`。）**
 - **空工作区的定义**：一个注册工作区在本次删除计划执行后，所有 alias bucket 里都没有任何 Chat Session 目录。判定以物理目录为准，不信任 `session_count`（它包含 archived，且来自 index counters）。同 root 的多个注册条目算**一个**工作区；注销时移除同 root 的全部条目。
 - **存量空工作区同样处理**：扫描时已经 0 session 的注册工作区（包括 root 目录已不存在的）也进入移除清单。
 - **alias id 一起写墓碑**：注册表里同 root 的 id、`session_index.jsonl` 里同 `workDir` 推导出的 bucket id、以及扫描时捕获的 alias id，全部写进 `deleted_workspace_ids`。只删 `workspaces` 条目而不写墓碑，index 里仍有 `workDir` 时会被 desktop 启动补录回来。

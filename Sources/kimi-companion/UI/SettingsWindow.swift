@@ -17,10 +17,10 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
     public static let defaultCleanupKeepCount = 3
-    public static let cleanupKeepCountRange = 0...20
-    /// 保留天数的默认值与合法范围；`0` 表示「不限天数」。
+    public static let cleanupKeepCountRange = 0...10
+    /// 保留天数的默认值与可选档位；`0` 表示「不限天数」。
     public static let defaultCleanupRetentionDays = 7
-    public static let cleanupRetentionDaysRange = 0...365
+    public static let cleanupRetentionDaysOptions = [0, 3, 5, 7, 30]
 
     @Published public var intervalSeconds: RefreshInterval {
         didSet { defaults.set(intervalSeconds.rawValue, forKey: Self.intervalKey) }
@@ -121,10 +121,11 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
                 .filter { ProviderID.supported.contains($0) }
         )
 
-        // `integer(forKey:)` 对「从未设置」与「显式存 0」返回同一个 0，而 0 是保留天数的合法值
-        // （不限天数）—— 因此必须区分「键不存在」与「值是 0」。
+        // `integer(forKey:)` 对「从未设置」与「显式存 0」返回同一个 0，而 0 是保留数的合法值
+        // （不保留名额）—— 因此必须用 `object(forKey:)` 区分「键不存在」与「值是 0」。
         let keep = defaults.object(forKey: Self.cleanupKeepCountKey) as? Int
         self.cleanupKeepCount = Self.clampKeepCount(keep ?? Self.defaultCleanupKeepCount)
+        // 保留天数的存量值收敛到合法档位（`0` = 不限 原样保留；越界 / 表外值落到最接近的档位）。
         let days = defaults.object(forKey: Self.cleanupRetentionDaysKey) as? Int
         self.cleanupRetentionDays = Self.clampRetentionDays(days ?? Self.defaultCleanupRetentionDays)
     }
@@ -134,14 +135,24 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         min(max(value, cleanupKeepCountRange.lowerBound), cleanupKeepCountRange.upperBound)
     }
 
-    /// 越界值夹回 `cleanupRetentionDaysRange`（下限 0 = 不限天数）。
+    /// 落到 `cleanupRetentionDaysOptions` 里的合法档位：`0`（不限）原样保留；其余越界 / 表外值
+    /// 夹回 0…30 后取最接近的正数档位（距离相同时取较小档）。
     public static func clampRetentionDays(_ value: Int) -> Int {
-        min(max(value, cleanupRetentionDaysRange.lowerBound), cleanupRetentionDaysRange.upperBound)
+        let upper = cleanupRetentionDaysOptions.max() ?? defaultCleanupRetentionDays
+        let clamped = min(max(value, 0), upper)
+        if cleanupRetentionDaysOptions.contains(clamped) { return clamped }
+        return cleanupRetentionDaysOptions.filter { $0 > 0 }.min { lhs, rhs in
+            let lhsDistance = abs(lhs - clamped)
+            let rhsDistance = abs(rhs - clamped)
+            return lhsDistance == rhsDistance ? lhs < rhs : lhsDistance < rhsDistance
+        } ?? defaultCleanupRetentionDays
     }
 }
 
-/// 偏好窗口控制器。窗口内容：刷新间隔 + 清理策略两项。
+/// 偏好窗口控制器。窗口内容：刷新间隔、Provider 启用开关、清理策略三组设置。
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let defaultSize = NSSize(width: 520, height: 560)
+    static let minimumSize = NSSize(width: 460, height: 420)
     private var window: NSWindow?
     private let onIntervalChange: (RefreshInterval) -> Void
     private let onProvidersChange: () -> Void
@@ -177,12 +188,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         )
         let host = NSHostingController(rootView: view)
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 420),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         w.contentViewController = host
+        w.contentMinSize = Self.minimumSize
+        w.setContentSize(Self.defaultSize)
         w.title = "kimi-companion 偏好"
         w.isReleasedWhenClosed = false
         w.delegate = self
@@ -218,59 +231,128 @@ private struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("刷新间隔")
-                Picker("刷新间隔", selection: $store.intervalSeconds) {
-                    ForEach(RefreshInterval.allCases, id: \.self) { option in
-                        Text("\(option.rawValue)s").tag(option)
+        Form {
+            Section {
+                LabeledContent("刷新间隔") {
+                    Picker("刷新间隔", selection: $store.intervalSeconds) {
+                        ForEach(RefreshInterval.allCases, id: \.self) { option in
+                            Text("\(option.rawValue)s").tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .onChange(of: store.intervalSeconds) { newValue in
+                        onIntervalChange(newValue)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .onChange(of: store.intervalSeconds) { newValue in
-                    onIntervalChange(newValue)
-                }
+            } header: {
+                SettingsSectionHeader(
+                    title: "刷新间隔",
+                    description: "余额、配额与今日用量的刷新频率。"
+                )
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Provider").font(.headline)
+            Section {
                 ForEach(ProviderID.supported, id: \.self) { provider in
-                    Toggle(provider.displayName, isOn: enabledBinding(for: provider))
-                        .toggleStyle(.switch)
+                    LabeledContent {
+                        Toggle(provider.displayName, isOn: enabledBinding(for: provider))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                    } label: {
+                        HStack(spacing: 8) {
+                            ProviderLogo(provider: provider)
+                            Text(provider.displayName)
+                        }
+                    }
                 }
+            } header: {
+                SettingsSectionHeader(
+                    title: "Provider",
+                    description: "关闭后不再抓取该 provider 的余额 / 配额，也不再出现在下拉菜单与「菜单栏显示」里。今日用量是合并口径，不受影响。"
+                )
             }
-            Text("关闭后不再抓取该 provider 的余额 / 配额，也不再出现在下拉菜单与「菜单栏显示」里。今日用量是合并口径，不受影响。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Text("工作区保留数").frame(width: 96, alignment: .leading)
-                Stepper(
-                    value: $store.cleanupKeepCount,
-                    in: SettingsStore.cleanupKeepCountRange
-                ) {
-                    Text(store.cleanupKeepCount == 0 ? "不保留" : "\(store.cleanupKeepCount) 个")
-                        .monospacedDigit()
-                        .frame(width: 56, alignment: .leading)
+            Section {
+                Picker("工作区保留数", selection: $store.cleanupKeepCount) {
+                    ForEach(SettingsStore.cleanupKeepCountRange, id: \.self) { count in
+                        Text(count == 0 ? "不保留" : "\(count) 个").tag(count)
+                    }
                 }
-            }
-            HStack {
-                Text("保留天数").frame(width: 96, alignment: .leading)
-                Stepper(
-                    value: $store.cleanupRetentionDays,
-                    in: SettingsStore.cleanupRetentionDaysRange
-                ) {
-                    Text(store.cleanupRetentionDays == 0 ? "不限" : "\(store.cleanupRetentionDays) 天")
-                        .monospacedDigit()
-                        .frame(width: 56, alignment: .leading)
+                .pickerStyle(.menu)
+                Picker("保留天数", selection: $store.cleanupRetentionDays) {
+                    ForEach(SettingsStore.cleanupRetentionDaysOptions, id: \.self) { days in
+                        Text(days == 0 ? "不限" : "\(days) 天").tag(days)
+                    }
                 }
+                .pickerStyle(.menu)
+            } header: {
+                SettingsSectionHeader(
+                    title: "清理策略",
+                    description: "清理 session 文件时，每个工作区保留最近 N 个（填 0 表示不保留名额）；只删除最后更新早于保留天数的 session（填 0 表示不限天数）。30 分钟活跃保护始终生效。"
+                )
             }
-            Text("清理 session 文件时，每个工作区保留最近 N 个；填 0 表示不保留名额（30 分钟活跃保护与保留天数仍然生效）。只有最后更新早于保留天数的 session 才会被删；保留天数填 0 表示不限天数。")
-                .font(.footnote)
+        }
+        .formStyle(.grouped)
+        .frame(
+            minWidth: SettingsWindowController.minimumSize.width,
+            maxWidth: .infinity,
+            minHeight: SettingsWindowController.minimumSize.height,
+            maxHeight: .infinity,
+            alignment: .topLeading
+        )
+    }
+}
+
+/// 偏好面板的 Provider 行图标：复用项目已备好的 provider logo（`LogoCatalog`，template 图，
+/// 自动跟随明暗着色）；资源缺失时退回 SF Symbol，不留空位。
+private struct ProviderLogo: View {
+    let provider: ProviderID
+
+    private static let images: [ProviderID: NSImage] = {
+        var result: [ProviderID: NSImage] = [:]
+        for id in ProviderID.supported {
+            if let image = LogoCatalog.image(for: id) { result[id] = image }
+        }
+        return result
+    }()
+
+    private func fallbackSymbol() -> String {
+        switch provider {
+        case .deepseek: return "sparkles"
+        case .opencodeGo: return "chevron.left.forwardslash.chevron.right"
+        case .commandCode: return "terminal"
+        case .kimi: return "moon.stars"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+
+    var body: some View {
+        if let image = Self.images[provider] {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 16, height: 16)
+        } else {
+            Image(systemName: fallbackSymbol())
+                .frame(width: 16, height: 16)
+        }
+    }
+}
+
+/// 分组标题 + 灰色描述句，对应图 1 右侧「后台 App 活动 / 这些 App 可…」的节奏。
+private struct SettingsSectionHeader: View {
+    let title: String
+    let description: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.primary)
+            Text(description)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(20)
-        .frame(width: 420, height: 420, alignment: .topLeading)
+        .textCase(nil)
+        .padding(.bottom, 4)
     }
 }

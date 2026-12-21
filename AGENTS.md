@@ -22,7 +22,7 @@ macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展�
 
 `清理 session 文件…` → 后台扫描 → 预览 → 用户点「确定」才执行（「取消」什么都不做）→ 结果弹窗 + 完整刷新。机制是**直接删文件系统 + 受控写 `projects.json` / `file/index.json` / `session_index.jsonl`**，不走 kimi-code HTTP、不 shell-out。**删除与注销不可撤销（写盘也不留 `.bak` 备份）。** 细节见 ADR-0007 / 0009 / 0015 / 0016 / 0017。
 
-- 策略是**合取**：Keep Count（默认 3，0…20；0 = 不保留名额）∧ 30 分钟活跃保护（写死常量）∧ Retention Days；参数在偏好面板。
+- 策略是**合取**：Keep Count（默认 3，0…10；0 = 不保留名额）∧ 30 分钟活跃保护（写死常量）∧ Retention Days（0 不限 / 3 / 5 / 7 / 30 天，默认 7）；参数在偏好面板。
 - 空工作区 = 计划执行后其所有 alias bucket 都无 session 目录（`additional_dirs` 也算归属；root 不存在也算空）；预览单独列节，与 session 删除共用一次确认。
 - 注销纪律：注册表是 `~/.kimi-code/projects.json`（schema v2），移除同 root 的全部 `projects` 条目并写入 `deleted_project_ids`（含注册表 alias id、`session_index.jsonl` 同 `workDir` 的 bucket id）；有改动才写，`.tmp` 原子替换，**不生成 `.bak` 备份**（ADR-0017），保留 `schema_version` / `migration` / `idempotency_keys` 与未知字段；apply 前重读，只注销「此刻仍注册且仍为空」的。缺失 / 损坏 / `schema_version > 2` 一律跳过，不重建、不回退 `workspaces.json`。
 - 无主附件 = `~/.kimi-code/files/` 中无任何现存会话引用的 `f_<id>` blob。判据是扫现存会话文本（`wire.jsonl` / `media/meta/*.json` / `tasks/*/output.log` 等）里的 `f_` token；只被待删会话引用的不算有主；加 30 分钟保护（`created_at` 缺失回退 mtime）。**不按 `media/` 副本判定**；引用读不全 → 整轮跳过。

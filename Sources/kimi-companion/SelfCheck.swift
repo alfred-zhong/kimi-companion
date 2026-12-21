@@ -4287,16 +4287,22 @@ public enum SelfCheck {
                       && defaults.object(forKey: SettingsStore.cleanupRetentionDaysKey) == nil)
 
             store.cleanupKeepCount = 5
-            store.cleanupRetentionDays = 0
+            store.cleanupRetentionDays = 30
             check("Settings.cleanup.persistsKeepCount", defaults.integer(forKey: SettingsStore.cleanupKeepCountKey) == 5)
-            // 0 是合法值（不限天数），必须与「从未设置」区分开。
-            check("Settings.cleanup.persistsZeroDays",
-                  defaults.object(forKey: SettingsStore.cleanupRetentionDaysKey) as? Int == 0)
+            check("Settings.cleanup.persistsRetentionDays",
+                  defaults.object(forKey: SettingsStore.cleanupRetentionDaysKey) as? Int == 30)
 
             let restored = SettingsStore(defaults: defaults)
-            check("Settings.cleanup.restores", restored.cleanupKeepCount == 5 && restored.cleanupRetentionDays == 0)
+            check("Settings.cleanup.restores", restored.cleanupKeepCount == 5 && restored.cleanupRetentionDays == 30)
 
-            // 0 也是 Keep Count 的合法值，必须与「从未设置」区分开（不能回退到默认 3）。
+            // 0 是保留天数的合法值（不限天数），必须与「从未设置」区分开。
+            store.cleanupRetentionDays = 0
+            check("Settings.cleanup.persistsUnlimitedDays",
+                  defaults.object(forKey: SettingsStore.cleanupRetentionDaysKey) as? Int == 0)
+            check("Settings.cleanup.restoresUnlimitedDays",
+                  SettingsStore(defaults: defaults).cleanupRetentionDays == 0)
+
+            // 0 是 Keep Count 的合法值，必须与「从未设置」区分开（不能回退到默认 3）。
             defaults.set(0, forKey: SettingsStore.cleanupKeepCountKey)
             let zeroKeep = SettingsStore(defaults: defaults)
             check("Settings.cleanup.persistsZeroKeep", zeroKeep.cleanupKeepCount == 0)
@@ -4304,13 +4310,18 @@ public enum SelfCheck {
             defaults.set(999, forKey: SettingsStore.cleanupKeepCountKey)
             defaults.set(-3, forKey: SettingsStore.cleanupRetentionDaysKey)
             let clamped = SettingsStore(defaults: defaults)
-            check("Settings.cleanup.clampsHigh", clamped.cleanupKeepCount == 20)
+            check("Settings.cleanup.clampsHigh", clamped.cleanupKeepCount == 10)
             check("Settings.cleanup.clampsLow", clamped.cleanupRetentionDays == 0)
             check("Settings.cleanup.clampHelpers",
-                  SettingsStore.clampKeepCount(-5) == 0 && SettingsStore.clampKeepCount(999) == 20
-                      && SettingsStore.clampRetentionDays(-1) == 0 && SettingsStore.clampRetentionDays(999) == 365)
-            check("Settings.cleanup.ranges",
-                  SettingsStore.cleanupKeepCountRange == 0...20 && SettingsStore.cleanupRetentionDaysRange == 0...365)
+                  SettingsStore.clampKeepCount(-5) == 0 && SettingsStore.clampKeepCount(999) == 10
+                      && SettingsStore.clampRetentionDays(-1) == 0 && SettingsStore.clampRetentionDays(999) == 30)
+            check("Settings.cleanup.retentionSnapsToOptions",
+                  SettingsStore.clampRetentionDays(0) == 0 && SettingsStore.clampRetentionDays(4) == 3
+                      && SettingsStore.clampRetentionDays(6) == 5 && SettingsStore.clampRetentionDays(8) == 7
+                      && SettingsStore.clampRetentionDays(20) == 30)
+            check("Settings.cleanup.options",
+                  SettingsStore.cleanupKeepCountRange == 0...10
+                      && SettingsStore.cleanupRetentionDaysOptions == [0, 3, 5, 7, 30])
 
             // 存量菜单栏 provider 值：未知 → 一次性自愈写回，键从未存在时不写盘；
             // 已启用的 `opencode-go` 原样保留。
