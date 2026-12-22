@@ -71,7 +71,8 @@ public final class CommandCodeProxyServer: @unchecked Sendable {
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
         let newListener: NWListener
         do {
-            newListener = try NWListener(using: parameters, on: nwPort)
+            // requiredLocalEndpoint 已带端口；再传 on: 会以 EINVAL 初始化失败。
+            newListener = try NWListener(using: parameters)
         } catch {
             return .failure(.listenerFailed("无法初始化本地监听：\(error.localizedDescription)"))
         }

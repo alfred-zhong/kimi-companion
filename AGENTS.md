@@ -100,7 +100,7 @@ make clean   # rm -rf build .build
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1319 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1320 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
 - `Balance/`：`Providers.swift`（协议 + 三 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
 - `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`OpenCodeSessionRotator`（「更换 OpenCode Go session 标识」：文本外科手术 + 原子写，ADR-0018）、`CommandCodeProxyConfigurator` + `CommandCodeBaseURLEditor`（托管 `[providers.CommandCode].base_url`：文本外科手术 + 原子写 + fail-safe，ADR-0021）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。

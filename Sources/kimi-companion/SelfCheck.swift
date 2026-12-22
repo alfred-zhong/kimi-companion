@@ -5059,6 +5059,22 @@ public enum SelfCheck {
                 }
                 server.stop()
             }
+
+            // 固定端口（非 0）也必须能用 requiredLocalEndpoint 正常监听。
+            var fixedPortStarted = false
+            for candidate in UInt16(49200)..<UInt16(49220) {
+                guard let fixed = try? CommandCodeProxyServer(
+                    port: candidate,
+                    upstreamBaseURL: "https://upstream.test/provider/v1"
+                ) else { continue }
+                if case .success(let bound) = fixed.start(timeout: 1) {
+                    fixedPortStarted = bound == candidate
+                    fixed.stop()
+                    break
+                }
+                fixed.stop()
+            }
+            check("Proxy.Server.fixedPortStarts", fixedPortStarted)
         }
 
         // MARK: - CommandCode 本地代理：真实 URLSession 上游客户端（URLProtocol 替身）
