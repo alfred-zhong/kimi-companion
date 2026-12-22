@@ -8,10 +8,17 @@ import Foundation
 public struct LiveBalanceSource: BalanceSource {
     public let config: KimiConfigSource
     public let http: HTTPClient
+    /// 开启 CommandCode 本地代理时指向**代理上游**（ADR-0021）；nil / 空 → 直接用 config 的 `base_url`。
+    public let commandCodeUpstreamOverride: @Sendable () -> String?
 
-    public init(config: KimiConfigSource = KimiConfigSource(), http: HTTPClient = URLSessionHTTPClient()) {
+    public init(
+        config: KimiConfigSource = KimiConfigSource(),
+        http: HTTPClient = URLSessionHTTPClient(),
+        commandCodeUpstreamOverride: @escaping @Sendable () -> String? = { nil }
+    ) {
         self.config = config
         self.http = http
+        self.commandCodeUpstreamOverride = commandCodeUpstreamOverride
     }
 
     public func capture(now: Date, enabledProviders: [ProviderID]) async -> BalanceCapture {
@@ -22,7 +29,14 @@ public struct LiveBalanceSource: BalanceSource {
             return .allFailed(.configUnreadable(reason), providers: enabled, now: now)
         case .malformed:
             return .allFailed(.configUnreadable("config.toml 解析失败"), providers: enabled, now: now)
-        case .loaded(let cfg):
+        case .loaded(let rawConfig):
+            let cfg: KimiConfig
+            if let override = commandCodeUpstreamOverride()?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !override.isEmpty {
+                cfg = rawConfig.replacingProviderBaseURL(override, forProvider: ProviderID.commandCode.configSectionName)
+            } else {
+                cfg = rawConfig
+            }
             // 全部停用：config 仍然读（`default_model` / `?kimi` 需要），但一条 provider 请求都不发。
             guard !enabled.isEmpty else {
                 return BalanceCapture(

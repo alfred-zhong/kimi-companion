@@ -4389,6 +4389,26 @@ public enum SelfCheck {
             check("Settings.providers.noHealOnInit",
                   defaults.stringArray(forKey: SettingsStore.disabledProvidersKey)
                   == ["zenmux", "deepseek"])
+
+            // CommandCode 本地代理开关默认关闭、键不存在不写盘、可持久化（ADR-0021）。
+            defaults.removeObject(forKey: SettingsStore.commandCodeProxyEnabledKey)
+            defaults.removeObject(forKey: SettingsStore.commandCodeProxyUpstreamKey)
+            let freshProxy = SettingsStore(defaults: defaults)
+            check("Settings.proxy.defaultOff", freshProxy.commandCodeProxyEnabled == false)
+            check("Settings.proxy.noWriteOnInit",
+                  defaults.object(forKey: SettingsStore.commandCodeProxyEnabledKey) == nil
+                      && defaults.object(forKey: SettingsStore.commandCodeProxyUpstreamKey) == nil)
+            check("Settings.proxy.upstreamNilByDefault", freshProxy.commandCodeProxyUpstreamBaseURL == nil)
+            freshProxy.commandCodeProxyEnabled = true
+            freshProxy.commandCodeProxyUpstreamBaseURL = "https://api.commandcode.ai/provider/v1"
+            check("Settings.proxy.persistsEnabled", defaults.bool(forKey: SettingsStore.commandCodeProxyEnabledKey))
+            let restoredProxy = SettingsStore(defaults: defaults)
+            check("Settings.proxy.restores",
+                  restoredProxy.commandCodeProxyEnabled
+                      && restoredProxy.commandCodeProxyUpstreamBaseURL == "https://api.commandcode.ai/provider/v1")
+            restoredProxy.commandCodeProxyUpstreamBaseURL = nil
+            check("Settings.proxy.clearsUpstream",
+                  defaults.object(forKey: SettingsStore.commandCodeProxyUpstreamKey) == nil)
         }
 
         // MARK: - LogoCatalog / 落地资源
@@ -4460,6 +4480,644 @@ public enum SelfCheck {
             check("Logo.debugAsserts.keys", Set(availability.keys) == Set(ProviderID.allCases.map { String(describing: $0) }))
         }
 
+        // MARK: - CommandCode 本地代理（ADR-0021）：session 标识抽取与校验
+
+        do {
+            let identity = CommandCodeSessionIdentity.self
+            check("Proxy.Identity.validAscii", identity.isValid("abc-123_XYZ"))
+            check("Proxy.Identity.accept256", identity.isValid(String(repeating: "a", count: 256)))
+            check("Proxy.Identity.rejectEmpty", !identity.isValid(""))
+            check("Proxy.Identity.rejectNull", !identity.isValid("null") && !identity.isValid("undefined"))
+            check("Proxy.Identity.rejectNonAscii", !identity.isValid("会话") && !identity.isValid("abc\n"))
+            check("Proxy.Identity.rejectOver256", !identity.isValid(String(repeating: "a", count: 257)))
+
+            let bothBody = Data(#"{"prompt_cache_key":"sess-abc","metadata":{"user_id":"anth-1"}}"#.utf8)
+            check("Proxy.Identity.prefersPromptCacheKey",
+                  identity.extractBodySessionID(from: bothBody) == "sess-abc")
+            let metadataOnly = Data(#"{"metadata":{"user_id":"sess-anth"}}"#.utf8)
+            check("Proxy.Identity.fallsBackMetadata",
+                  identity.extractBodySessionID(from: metadataOnly) == "sess-anth")
+            let invalidPrompt = Data(#"{"prompt_cache_key":"null","metadata":{"user_id":"ok"}}"#.utf8)
+            check("Proxy.Identity.invalidPromptFallsBack",
+                  identity.extractBodySessionID(from: invalidPrompt) == "ok")
+            check("Proxy.Identity.missing", identity.extractBodySessionID(from: Data(#"{"model":"x"}"#.utf8)) == nil)
+            check("Proxy.Identity.notObject", identity.extractBodySessionID(from: Data(#"[1,2]"#.utf8)) == nil)
+            check("Proxy.Identity.notJSON", identity.extractBodySessionID(from: Data("not json".utf8)) == nil)
+
+            check("Proxy.Inject.none",
+                  identity.resolve(existingHeader: nil, body: Data(#"{}"#.utf8)) == .none)
+            check("Proxy.Inject.fromBody",
+                  identity.resolve(existingHeader: nil, body: bothBody) == .inject("sess-abc"))
+            check("Proxy.Inject.emptyExisting",
+                  identity.resolve(existingHeader: "", body: bothBody) == .inject("sess-abc"))
+            check("Proxy.Inject.keepExisting",
+                  identity.resolve(existingHeader: "manual-id", body: bothBody) == .keepExisting("manual-id"))
+        }
+
+        // MARK: - CommandCode 本地代理（ADR-0021）：base_url 文本手术与配置托管
+
+        do {
+            let editor = CommandCodeBaseURLEditor.self
+            let sample = """
+            # top
+            default_model = "CommandCode/deepseek/deepseek-v4.1-flash"
+
+            [providers.CommandCode]
+            type = "openai_responses"
+            api_key = "sk-test"
+            base_url = "https://api.commandcode.ai/provider/v1" # keep me
+
+            [providers.Kimi]
+            base_url = "https://api.moonshot.cn/v1"
+            """
+            check("Proxy.Editor.replaces",
+                  editor.replacingBaseURL(in: sample, with: "http://127.0.0.1:48620/provider/v1")
+                    == .success(sample.replacingOccurrences(
+                        of: "https://api.commandcode.ai/provider/v1",
+                        with: "http://127.0.0.1:48620/provider/v1"
+                    )))
+            check("Proxy.Editor.current",
+                  editor.baseURL(in: sample) == .success("https://api.commandcode.ai/provider/v1"))
+
+            let quotedSection = """
+            [providers."CommandCode"]
+            api_key = "sk-test"
+            base_url = 'https://api.commandcode.ai/provider/v1'
+            """
+            check("Proxy.Editor.quotedSection",
+                  editor.baseURL(in: quotedSection) == .success("https://api.commandcode.ai/provider/v1"))
+            check("Proxy.Editor.singleQuoteReplace",
+                  editor.replacingBaseURL(in: quotedSection, with: "http://127.0.0.1:48620/provider/v1")
+                    == .success(quotedSection.replacingOccurrences(
+                        of: "https://api.commandcode.ai/provider/v1",
+                        with: "http://127.0.0.1:48620/provider/v1"
+                    )))
+            check("Proxy.Editor.missingSection",
+                  editor.baseURL(in: "[providers.Kimi]\nbase_url = \"x\"\n") == .failure(.providerSectionMissing))
+            check("Proxy.Editor.missingKey",
+                  editor.baseURL(in: "[providers.CommandCode]\ntype = \"x\"\n") == .failure(.baseURLMissing))
+            check("Proxy.Editor.unquotedValue",
+                  editor.baseURL(in: "[providers.CommandCode]\nbase_url = 123\n") == .failure(.unsupportedValueShape))
+
+            check("Proxy.Config.localBaseURL",
+                  CommandCodeProxyConfigurator.localBaseURL(
+                    forUpstream: "https://api.commandcode.ai/provider/v1", port: 48620
+                  ) == "http://127.0.0.1:48620/provider/v1")
+            check("Proxy.Config.localBaseURLTrimsSlash",
+                  CommandCodeProxyConfigurator.localBaseURL(
+                    forUpstream: "https://api.commandcode.ai/provider/v1/", port: 48620
+                  ) == "http://127.0.0.1:48620/provider/v1")
+            check("Proxy.Config.localBaseURLRejectsHTTP",
+                  CommandCodeProxyConfigurator.localBaseURL(
+                    forUpstream: "http://api.commandcode.ai/provider/v1", port: 48620
+                  ) == nil)
+
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-proxy-\(UUID().uuidString)", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+            let file = dir.appendingPathComponent("config.toml")
+            let upstream = "https://api.commandcode.ai/provider/v1"
+            let local = "http://127.0.0.1:48620/provider/v1"
+            let port: UInt16 = 48620
+            let configurator = CommandCodeProxyConfigurator(configPath: file, port: port)
+
+            try? Data(sample.utf8).write(to: file)
+            let plan = configurator.planEnable(storedUpstream: nil)
+            check("Proxy.Config.plan", plan == .success(.init(
+                upstream: upstream, currentBaseURL: upstream, localBaseURL: local, needsRewrite: true
+            )))
+            let enableResult = plan.value.map { configurator.applyEnable($0) }
+            check("Proxy.Config.enableResult",
+                  enableResult == .success(.rewritten(upstream: upstream, newBaseURL: local)))
+            let afterEnable = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            check("Proxy.Config.enableRewroteBaseURL",
+                  CommandCodeBaseURLEditor.baseURL(in: afterEnable) == .success(local))
+            check("Proxy.Config.enablePreservedRest",
+                  afterEnable.contains("default_model = \"CommandCode/deepseek/deepseek-v4.1-flash\"")
+                      && afterEnable.contains("base_url = \"https://api.moonshot.cn/v1\"")
+                      && afterEnable.contains("# keep me"))
+            check("Proxy.Config.noBackups",
+                  ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted() == ["config.toml"])
+            check("Proxy.Config.alreadyLocalPlan",
+                  configurator.planEnable(storedUpstream: upstream) == .success(.init(
+                      upstream: upstream, currentBaseURL: local, localBaseURL: local, needsRewrite: false
+                  )))
+            check("Proxy.Config.disableRestores",
+                  configurator.disable(storedUpstream: upstream) == .success(.restored(upstream: upstream)))
+            let afterDisable = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            check("Proxy.Config.disableRestoredBaseURL",
+                  CommandCodeBaseURLEditor.baseURL(in: afterDisable) == .success(upstream))
+            check("Proxy.Config.disableAlreadyUpstream",
+                  configurator.disable(storedUpstream: upstream) == .success(.alreadyUpstream(upstream: upstream)))
+
+            let driftedText = "[providers.CommandCode]\nbase_url = \"https://custom.example/provider/v1\"\n"
+            try? Data(driftedText.utf8).write(to: file)
+            check("Proxy.Config.planDrift",
+                  configurator.planEnable(storedUpstream: upstream) == .failure(.drifted(current: "https://custom.example/provider/v1")))
+            check("Proxy.Config.disableLeftUntouched",
+                  configurator.disable(storedUpstream: upstream)
+                    == .success(.leftUntouched(current: "https://custom.example/provider/v1")))
+            check("Proxy.Config.driftFileUntouched",
+                  (try? String(contentsOf: file, encoding: .utf8)) == driftedText)
+
+            let missingKeyText = "[providers.CommandCode]\ntype = \"openai_responses\"\n"
+            try? Data(missingKeyText.utf8).write(to: file)
+            check("Proxy.Config.planMissingKeyFails",
+                  configurator.planEnable(storedUpstream: nil) == .failure(.edit(.baseURLMissing)))
+            check("Proxy.Config.missingKeyFileUntouched",
+                  (try? String(contentsOf: file, encoding: .utf8)) == missingKeyText)
+
+            let missingFile = CommandCodeProxyConfigurator(
+                configPath: dir.appendingPathComponent("gone.toml"), port: port
+            )
+            check("Proxy.Config.missingFileFails",
+                  missingFile.planEnable(storedUpstream: nil) == .failure(.configMissing))
+            check("Proxy.Config.messages",
+                  [CommandCodeProxyConfigurator.Failure.configMissing,
+                   .unreadable,
+                   .edit(.providerSectionMissing),
+                   .edit(.baseURLMissing),
+                   .edit(.unsupportedValueShape),
+                   .concurrentlyModified,
+                   .writeFailed,
+                   .unsupportedUpstream("http://x"),
+                   .drifted(current: "https://x"),
+                   .unexpectedLocalBaseURL("http://127.0.0.1:48620/provider/v1")]
+                    .allSatisfy { !CommandCodeProxyConfigurator.message(for: $0).isEmpty })
+        }
+
+        // MARK: - CommandCode 本地代理（ADR-0021）：HTTP 服务器端到端（本地回环 + fake 上游）
+
+        do {
+            struct CallResult: @unchecked Sendable {
+                let status: Int
+                let body: Data
+                let contentType: String?
+            }
+
+            final class FakeUpstream: ProxyUpstreamClient, @unchecked Sendable {
+                private let lock = NSLock()
+                private var recorded: [ProxyUpstreamRequest] = []
+                var head = ProxyUpstreamResponseHead(statusCode: 200, headers: [])
+                var chunks: [Data] = []
+                var failure: Error?
+
+                func configure(
+                    head: ProxyUpstreamResponseHead,
+                    chunks: [Data],
+                    failure: Error? = nil
+                ) {
+                    lock.lock()
+                    self.head = head
+                    self.chunks = chunks
+                    self.failure = failure
+                    lock.unlock()
+                }
+
+                func resetRequests() {
+                    lock.lock()
+                    recorded = []
+                    lock.unlock()
+                }
+
+                func requests() -> [ProxyUpstreamRequest] {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return recorded
+                }
+
+                func send(_ request: ProxyUpstreamRequest) async throws -> ProxyUpstreamResponse {
+                    let snapshot: (head: ProxyUpstreamResponseHead, chunks: [Data], failure: Error?) = lock.withLock {
+                        recorded.append(request)
+                        return (self.head, self.chunks, self.failure)
+                    }
+                    let head = snapshot.head
+                    let chunks = snapshot.chunks
+                    if let failure = snapshot.failure { throw failure }
+                    let stream = AsyncThrowingStream<Data, Error> { continuation in
+                        for chunk in chunks { continuation.yield(chunk) }
+                        continuation.finish()
+                    }
+                    return ProxyUpstreamResponse(
+                        head: head,
+                        body: ProxyUpstreamBody(stream: stream, cancel: {})
+                    )
+                }
+            }
+
+            func upstreamHeader(_ request: ProxyUpstreamRequest, _ name: String) -> String? {
+                request.headers.filter { $0.name.lowercased() == name.lowercased() }.map(\.value).last
+            }
+
+            let fake = FakeUpstream()
+            let server = try? CommandCodeProxyServer(
+                port: 0,
+                upstreamBaseURL: "https://upstream.test/provider/v1",
+                upstreamClient: fake
+            )
+            check("Proxy.Server.init", server != nil)
+            if let server {
+                let started = server.start(timeout: 3)
+                check("Proxy.Server.start", started.value != nil)
+                if let port = started.value {
+                    let session = URLSession(configuration: URLSessionHTTPClient.ephemeralConfiguration())
+
+                    func call(_ request: URLRequest) -> Result<CallResult, Error> {
+                        syncResult {
+                            let (data, response) = try await session.data(for: request)
+                            guard let http = response as? HTTPURLResponse else {
+                                throw URLError(.badServerResponse)
+                            }
+                            return CallResult(
+                                status: http.statusCode,
+                                body: data,
+                                contentType: http.value(forHTTPHeaderField: "Content-Type")
+                            )
+                        }
+                    }
+
+                    func makeRequest(
+                        path: String,
+                        method: String = "POST",
+                        headers: [String: String] = [:],
+                        body: Data? = nil
+                    ) -> URLRequest {
+                        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+                        request.httpMethod = method
+                        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+                        request.httpBody = body
+                        return request
+                    }
+
+                    // 1. 流式响应 + 从 prompt_cache_key 注入 header + 头/体/查询串透传。
+                    let promptBody = Data(#"{"model":"deepseek/deepseek-v4.1-flash","input":"hi","prompt_cache_key":"sess-A"}"#.utf8)
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 200, headers: [
+                            ProxyHeader(name: "Content-Type", value: "text/event-stream"),
+                            ProxyHeader(name: "X-Upstream", value: "yes"),
+                        ]),
+                        chunks: [Data("data: 1\n\n".utf8), Data("data: 2\n\n".utf8)]
+                    )
+                    let ok = call(makeRequest(
+                        path: "/provider/v1/responses?x=1",
+                        headers: [
+                            "Authorization": "Bearer key",
+                            "Content-Type": "application/json",
+                            "x-cmd-zdr": "1",
+                        ],
+                        body: promptBody
+                    ))
+                    check("Proxy.Server.okStatus", ok.value?.status == 200)
+                    check("Proxy.Server.streamedBody",
+                          ok.value?.body == Data("data: 1\n\ndata: 2\n\n".utf8))
+                    check("Proxy.Server.contentType", ok.value?.contentType == "text/event-stream")
+                    let firstRequest = fake.requests().first
+                    check("Proxy.Server.forwardedOnce", fake.requests().count == 1)
+                    check("Proxy.Server.upstreamURL",
+                          firstRequest?.url.absoluteString == "https://upstream.test/provider/v1/responses?x=1")
+                    check("Proxy.Server.method", firstRequest?.method == "POST")
+                    check("Proxy.Server.injectedPromptKey",
+                          firstRequest.map { upstreamHeader($0, "CommandCode-Session-Id") == "sess-A" } == true)
+                    check("Proxy.Server.authPassed",
+                          firstRequest.map { upstreamHeader($0, "Authorization") == "Bearer key" } == true)
+                    check("Proxy.Server.zdrPassed",
+                          firstRequest.map { upstreamHeader($0, "x-cmd-zdr") == "1" } == true)
+                    check("Proxy.Server.contentTypePassed",
+                          firstRequest.map { upstreamHeader($0, "Content-Type") == "application/json" } == true)
+                    check("Proxy.Server.bodyUntouched", firstRequest?.body == promptBody)
+                    check("Proxy.Server.noHostHeader",
+                          firstRequest.map { upstreamHeader($0, "Host") == nil } == true)
+                    check("Proxy.Server.stripsAcceptEncoding",
+                          firstRequest.map { upstreamHeader($0, "Accept-Encoding") == nil } == true)
+
+                    // 2. 已有 header 原样保留，不覆盖。
+                    fake.resetRequests()
+                    _ = call(makeRequest(
+                        path: "/provider/v1/responses",
+                        headers: ["CommandCode-Session-Id": "manual-id"],
+                        body: promptBody
+                    ))
+                    check("Proxy.Server.keepsExistingHeader",
+                          fake.requests().first.map { upstreamHeader($0, "CommandCode-Session-Id") == "manual-id" } == true)
+                    check("Proxy.Server.existingHeaderNotDuplicated",
+                          fake.requests().first.map {
+                              $0.headers.filter { $0.name.lowercased() == "commandcode-session-id" }.count == 1
+                          } == true)
+
+                    // 3. 取不到合法标识 → 不补 header，原样转发。
+                    fake.resetRequests()
+                    _ = call(makeRequest(
+                        path: "/provider/v1/responses",
+                        headers: ["Content-Type": "application/json"],
+                        body: Data(#"{"model":"x"}"#.utf8)
+                    ))
+                    check("Proxy.Server.noHeaderWhenMissing",
+                          fake.requests().first.map { upstreamHeader($0, "CommandCode-Session-Id") == nil } == true)
+
+                    // 4. /messages 的 metadata.user_id。
+                    fake.resetRequests()
+                    _ = call(makeRequest(
+                        path: "/provider/v1/messages",
+                        headers: ["Content-Type": "application/json"],
+                        body: Data(#"{"metadata":{"user_id":"sess-anth"}}"#.utf8)
+                    ))
+                    check("Proxy.Server.anthropicMetadata",
+                          fake.requests().first.map { upstreamHeader($0, "CommandCode-Session-Id") == "sess-anth" } == true)
+
+                    // 5. /models 透传（无 body 不补 header）。
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 200, headers: [
+                            ProxyHeader(name: "Content-Type", value: "application/json"),
+                        ]),
+                        chunks: [Data(#"{"data":[]}"#.utf8)]
+                    )
+                    fake.resetRequests()
+                    let models = call(makeRequest(path: "/provider/v1/models", method: "GET"))
+                    check("Proxy.Server.modelsStatus", models.value?.status == 200)
+                    check("Proxy.Server.modelsBody", models.value?.body == Data(#"{"data":[]}"#.utf8))
+                    check("Proxy.Server.modelsMethod", fake.requests().first?.method == "GET")
+                    check("Proxy.Server.modelsNoSession",
+                          fake.requests().first.map { upstreamHeader($0, "CommandCode-Session-Id") == nil } == true)
+
+                    // 6. 前缀之外 404，且不打上游。
+                    fake.resetRequests()
+                    let outside = call(makeRequest(path: "/alpha/billing/credits", method: "GET"))
+                    check("Proxy.Server.outsideStatus", outside.value?.status == 404)
+                    check("Proxy.Server.outsideNoUpstream", fake.requests().isEmpty)
+
+                    // 7. 上游 4xx 状态码与错误体原样透传。
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 400, headers: [
+                            ProxyHeader(name: "Content-Type", value: "application/json"),
+                        ]),
+                        chunks: [Data(#"{"error":{"code":"session_id_required"}}"#.utf8)]
+                    )
+                    let upstreamError = call(makeRequest(
+                        path: "/provider/v1/responses",
+                        headers: ["Content-Type": "application/json"],
+                        body: promptBody
+                    ))
+                    check("Proxy.Server.upstreamStatusPassed", upstreamError.value?.status == 400)
+                    check("Proxy.Server.upstreamBodyPassed",
+                          upstreamError.value?.body == Data(#"{"error":{"code":"session_id_required"}}"#.utf8))
+
+                    // 8. 代理自身连不上上游：502 / 504 合成错误信封。
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 200, headers: []),
+                        chunks: [],
+                        failure: URLError(.timedOut)
+                    )
+                    let timeout = call(makeRequest(
+                        path: "/provider/v1/responses",
+                        headers: ["Content-Type": "application/json"],
+                        body: promptBody
+                    ))
+                    check("Proxy.Server.timeoutStatus", timeout.value?.status == 504)
+                    if let data = timeout.value?.body,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let error = json["error"] as? [String: Any] {
+                        check("Proxy.Server.timeoutEnvelope",
+                              error["code"] as? String == "proxy_upstream_timeout"
+                                  && error["type"] as? String == "server_error"
+                                  && (error["message"] as? String)?.isEmpty == false)
+                    } else { check("Proxy.Server.timeoutEnvelope", false) }
+                    let timeoutAnthropic = call(makeRequest(
+                        path: "/provider/v1/messages",
+                        headers: ["Content-Type": "application/json"],
+                        body: Data(#"{"metadata":{"user_id":"sess-anth"}}"#.utf8)
+                    ))
+                    check("Proxy.Server.timeoutAnthropicStatus", timeoutAnthropic.value?.status == 504)
+                    if let data = timeoutAnthropic.value?.body,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let error = json["error"] as? [String: Any] {
+                        check("Proxy.Server.timeoutAnthropicEnvelope",
+                              json["type"] as? String == "error" && error["type"] as? String == "api_error")
+                    } else { check("Proxy.Server.timeoutAnthropicEnvelope", false) }
+
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 200, headers: []),
+                        chunks: [],
+                        failure: URLError(.cannotConnectToHost)
+                    )
+                    let refused = call(makeRequest(
+                        path: "/provider/v1/responses",
+                        headers: ["Content-Type": "application/json"],
+                        body: promptBody
+                    ))
+                    check("Proxy.Server.refusedStatus", refused.value?.status == 502)
+                    if let data = refused.value?.body,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let error = json["error"] as? [String: Any] {
+                        check("Proxy.Server.refusedEnvelope", error["code"] as? String == "proxy_upstream_unreachable")
+                    } else { check("Proxy.Server.refusedEnvelope", false) }
+
+                    // 9. 端口被占用时第二次 start 失败。
+                    let second = try? CommandCodeProxyServer(
+                        port: port,
+                        upstreamBaseURL: "https://upstream.test/provider/v1",
+                        upstreamClient: fake
+                    )
+                    if let second {
+                        check("Proxy.Server.portBusyFails", second.start(timeout: 1).value == nil)
+                        second.stop()
+                    } else { check("Proxy.Server.secondInit", false) }
+                }
+                server.stop()
+            }
+        }
+
+        // MARK: - CommandCode 本地代理：真实 URLSession 上游客户端（URLProtocol 替身）
+
+        do {
+            struct UpstreamTrip: @unchecked Sendable {
+                let status: Int
+                let headers: [ProxyHeader]
+                let body: Data
+                let chunkCount: Int
+                let sentAuthorization: String?
+                let sentSession: String?
+                let sentMethod: String?
+                let sentURL: String?
+            }
+
+            let responseBody = Data("data: one\n\ndata: two\n\n".utf8)
+            MockProxyUpstreamURLProtocol.configure(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream", "X-Mock": "1"],
+                body: responseBody
+            )
+            let config = URLSessionHTTPClient.ephemeralConfiguration()
+            config.protocolClasses = [MockProxyUpstreamURLProtocol.self]
+            let upstreamClient = URLSessionProxyUpstreamClient(configuration: config)
+            let upstreamRequest = ProxyUpstreamRequest(
+                method: "POST",
+                url: URL(string: "https://mock.example/provider/v1/responses")!,
+                headers: [
+                    ProxyHeader(name: "Authorization", value: "Bearer test"),
+                    ProxyHeader(name: "CommandCode-Session-Id", value: "sess-1"),
+                    ProxyHeader(name: "Content-Type", value: "application/json"),
+                ],
+                body: Data(#"{"prompt_cache_key":"sess-1"}"#.utf8)
+            )
+            let trip = syncResult { () -> UpstreamTrip in
+                let response = try await upstreamClient.send(upstreamRequest)
+                var body = Data()
+                var chunks = 0
+                for try await chunk in response.body.stream {
+                    body.append(chunk)
+                    chunks += 1
+                }
+                let captured = MockProxyUpstreamURLProtocol.lastRequest()
+                let headers = captured?.allHTTPHeaderFields ?? [:]
+                return UpstreamTrip(
+                    status: response.head.statusCode,
+                    headers: response.head.headers,
+                    body: body,
+                    chunkCount: chunks,
+                    sentAuthorization: headers["Authorization"],
+                    sentSession: headers["CommandCode-Session-Id"],
+                    sentMethod: captured?.httpMethod,
+                    sentURL: captured?.url?.absoluteString
+                )
+            }
+            let value = trip.value
+            check("Proxy.Client.status", value?.status == 200)
+            check("Proxy.Client.body", value?.body == responseBody)
+            check("Proxy.Client.streamedChunks", (value?.chunkCount ?? 0) > 1)
+            check("Proxy.Client.contentType",
+                  value?.headers.contains { $0.name.lowercased() == "content-type" && $0.value == "text/event-stream" } == true)
+            check("Proxy.Client.forwardedAuth", value?.sentAuthorization == "Bearer test")
+            check("Proxy.Client.forwardedSession", value?.sentSession == "sess-1")
+            check("Proxy.Client.method", value?.sentMethod == "POST")
+            check("Proxy.Client.url", value?.sentURL == "https://mock.example/provider/v1/responses")
+        }
+
+        // MARK: - CommandCode 本地代理：配额抓取走代理上游（不读被改写的 localhost base_url）
+
+        do {
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-proxy-balance-\(UUID().uuidString)", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+            let configPath = dir.appendingPathComponent("config.toml").path
+            let text = """
+            default_model = "CommandCode/deepseek/deepseek-v4.1-flash"
+
+            [providers.CommandCode]
+            type = "openai_responses"
+            api_key = "sk-commandcode"
+            base_url = "http://127.0.0.1:48620/provider/v1"
+            """
+            try? Data(text.utf8).write(to: URL(fileURLWithPath: configPath))
+            let http = RoutingHTTP(bodies: [
+                "/alpha/billing/credits":
+                    #"{"credits":{"monthlyCredits":69.9},"windowLimits":{"fiveHour":{"used":1,"cap":14,"exceeded":false,"resetAt":1796719801412},"weekly":{"used":1,"cap":35,"exceeded":false,"resetAt":1797306601412}}}"#,
+                "/alpha/billing/subscriptions":
+                    #"{"success":true,"data":{"planId":"individual-goat","currentPeriodEnd":"2027-01-08T03:44:48.000Z"}}"#,
+                "/alpha/usage/summary":
+                    #"{"totalMonthlyCredits":0.1}"#,
+            ])
+            let customUpstream = "https://custom.example/provider/v1"
+            let source = LiveBalanceSource(
+                config: KimiConfigSource(configPath: configPath),
+                http: http,
+                commandCodeUpstreamOverride: { customUpstream }
+            )
+            let capture = sync { await source.capture(now: now, enabledProviders: [.commandCode]) }
+            check("Proxy.Balance.result", capture.capture(for: .commandCode).result != nil)
+            check("Proxy.Balance.requestedThree", http.requestedURLs.count == 3)
+            check("Proxy.Balance.usesStoredUpstream",
+                  !http.requestedURLs.isEmpty
+                      && http.requestedURLs.allSatisfy { $0.hasPrefix("https://custom.example/alpha/") })
+            check("Proxy.Balance.notLocalhost",
+                  http.requestedURLs.allSatisfy { !$0.contains("127.0.0.1") })
+            check("Proxy.Balance.authPassed",
+                  http.requestedHeaders["Authorization"] == "Bearer sk-commandcode")
+        }
+
+        // MARK: - CommandCode 本地代理：协调器开关 / 启动对账 / fail-safe
+
+        do {
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory
+                .appendingPathComponent("kimi-companion-proxy-coord-\(UUID().uuidString)", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+            let file = dir.appendingPathComponent("config.toml")
+            let upstream = "https://api.commandcode.ai/provider/v1"
+            let local = "http://127.0.0.1:0/provider/v1"
+            let baseConfig = """
+            default_model = "CommandCode/deepseek/deepseek-v4.1-flash"
+
+            [providers.CommandCode]
+            type = "openai_responses"
+            api_key = "sk-test"
+            base_url = "\(upstream)"
+            """
+            try? Data(baseConfig.utf8).write(to: file)
+
+            let suite = "kimi-companion-proxy-coord-\(UUID().uuidString)"
+            if let defaults = UserDefaults(suiteName: suite) {
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let store = SettingsStore(defaults: defaults)
+                let coordinator = CommandCodeProxyCoordinator(store: store, port: 0, configPath: file)
+
+                let enableAlert = coordinator.enableFromUI()
+                check("Proxy.Coord.enableAlert", enableAlert?.title == "CommandCode 本地代理已开启")
+                check("Proxy.Coord.enabled", store.commandCodeProxyEnabled)
+                check("Proxy.Coord.upstreamStored", store.commandCodeProxyUpstreamBaseURL == upstream)
+                check("Proxy.Coord.statusRunning", store.commandCodeProxyStatus?.contains("运行中") == true)
+                check("Proxy.Coord.rewroteConfig",
+                      (try? String(contentsOf: file, encoding: .utf8))
+                        .map { CommandCodeBaseURLEditor.baseURL(in: $0) } == .success(local))
+
+                let disableAlert = coordinator.disableFromUI()
+                check("Proxy.Coord.disableAlert", disableAlert?.title == "已关闭 CommandCode 本地代理")
+                check("Proxy.Coord.disabled",
+                      !store.commandCodeProxyEnabled
+                          && store.commandCodeProxyUpstreamBaseURL == nil
+                          && store.commandCodeProxyStatus == nil)
+                check("Proxy.Coord.restoredConfig",
+                      (try? String(contentsOf: file, encoding: .utf8))
+                        .map { CommandCodeBaseURLEditor.baseURL(in: $0) } == .success(upstream))
+
+                // 启动对账：开关持久化开启且配置仍是原上游 → 自动重新改写并起监听，不弹窗。
+                defaults.set(true, forKey: SettingsStore.commandCodeProxyEnabledKey)
+                defaults.set(upstream, forKey: SettingsStore.commandCodeProxyUpstreamKey)
+                let launchStore = SettingsStore(defaults: defaults)
+                let launchCoordinator = CommandCodeProxyCoordinator(store: launchStore, port: 0, configPath: file)
+                let startupAlert = launchCoordinator.reconcileOnLaunch()
+                check("Proxy.Coord.launchReconcileNoAlert", startupAlert == nil)
+                check("Proxy.Coord.launchReconcileEnabled", launchStore.commandCodeProxyEnabled)
+                check("Proxy.Coord.launchReconcileRewrote",
+                      (try? String(contentsOf: file, encoding: .utf8))
+                        .map { CommandCodeBaseURLEditor.baseURL(in: $0) } == .success(local))
+                _ = launchCoordinator.disableFromUI()
+                check("Proxy.Coord.launchRecleaned",
+                      (try? String(contentsOf: file, encoding: .utf8))
+                        .map { CommandCodeBaseURLEditor.baseURL(in: $0) } == .success(upstream))
+
+                // 配置漂移：启动对账按失败处理、不改文件、开关落回关闭。
+                let driftText = "[providers.CommandCode]\nbase_url = \"https://custom.example/provider/v1\"\n"
+                try? Data(driftText.utf8).write(to: file)
+                defaults.set(true, forKey: SettingsStore.commandCodeProxyEnabledKey)
+                defaults.set(upstream, forKey: SettingsStore.commandCodeProxyUpstreamKey)
+                let driftStore = SettingsStore(defaults: defaults)
+                let driftCoordinator = CommandCodeProxyCoordinator(store: driftStore, port: 0, configPath: file)
+                let driftAlert = driftCoordinator.reconcileOnLaunch()
+                check("Proxy.Coord.driftAlert", driftAlert?.title == "CommandCode 本地代理未启动")
+                check("Proxy.Coord.driftDisables", !driftStore.commandCodeProxyEnabled)
+                check("Proxy.Coord.driftClearsUpstream", driftStore.commandCodeProxyUpstreamBaseURL == nil)
+                check("Proxy.Coord.driftKeepsConfig",
+                      (try? String(contentsOf: file, encoding: .utf8)) == driftText)
+            } else {
+                check("Proxy.Coord.suiteAvailable", false)
+            }
+        }
+
         // MARK: - App 图标（Resources/AppIcon.icns + Info.plist 的 CFBundleIconFile）
 
         do {
@@ -4503,6 +5161,65 @@ public enum SelfCheck {
         for f in failures { print("  - \(f)") }
         return 1
     }
+}
+
+/// SelfCheck 用 URLProtocol 替身：验证生产 `URLSessionProxyUpstreamClient` 的流式解码。
+private final class MockProxyUpstreamURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var statusCode = 200
+    private static var responseHeaders: [String: String] = [:]
+    private static var responseBody = Data()
+    private static var requests: [URLRequest] = []
+
+    static func configure(statusCode: Int, headers: [String: String], body: Data) {
+        lock.withLock {
+            Self.statusCode = statusCode
+            Self.responseHeaders = headers
+            Self.responseBody = body
+            Self.requests = []
+        }
+    }
+
+    static func lastRequest() -> URLRequest? {
+        lock.withLock { requests.last }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "mock.example"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let snapshot: (Int, [String: String], Data) = Self.lock.withLock {
+            Self.requests.append(request)
+            return (Self.statusCode, Self.responseHeaders, Self.responseBody)
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: snapshot.0,
+                httpVersion: "HTTP/1.1",
+                headerFields: snapshot.1
+              )
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if snapshot.2.count > 1 {
+            let mid = snapshot.2.count / 2
+            client?.urlProtocol(self, didLoad: snapshot.2.subdata(in: 0..<mid))
+            client?.urlProtocol(self, didLoad: snapshot.2.subdata(in: mid..<snapshot.2.count))
+        } else {
+            client?.urlProtocol(self, didLoad: snapshot.2)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 /// SelfCheck 内 async 桥接用的单槽盒子。

@@ -53,6 +53,19 @@ public struct KimiConfig: Sendable, Equatable {
         guard let dot = path.firstIndex(of: "."), path[..<dot] == "services" else { return nil }
         return services[String(path[path.index(after: dot)...])]
     }
+
+    /// 生成一个只替换指定 provider 段 `base_url` 的副本（保留凭据及其余字段）。
+    public func replacingProviderBaseURL(_ baseURL: String, forProvider name: String) -> KimiConfig {
+        guard let entry = providers[name] else { return self }
+        var updated = providers
+        updated[name] = KimiProviderEntry(
+            name: entry.name,
+            baseURL: baseURL,
+            apiKey: entry.apiKey,
+            usesAPIKeyEnv: entry.usesAPIKeyEnv
+        )
+        return KimiConfig(defaultModel: defaultModel, providers: updated, services: services)
+    }
 }
 
 /// 一次 config.toml 读取的结果。

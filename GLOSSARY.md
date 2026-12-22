@@ -26,6 +26,20 @@ _Avoid_: 当前 Provider（没说清是展示、抓取还是用量来源）
 kimi-code 请求 OpenCode Go 时附带的 `x-opencode-session` 值，用来标识一串会话；菜单里的「更换 OpenCode Go session 标识」只替换这一个值。
 _Avoid_: 会话 ID（容易与 kimi-code 本地 session 目录混淆）
 
+## CommandCode
+
+**CommandCode Session 标识**:
+kimi-code 发往 CommandCode Provider API 的每个对话专用的稳定值，经 `CommandCode-Session-Id` 请求头传递；同一对话内不变，下一个对话换新值。与 OpenCode Go 的 Session 标识是两回事。
+_Avoid_: 共享 UUID（所有对话共用的静态值）、会话 ID（容易与 kimi-code 本地 session 混淆）
+
+**CommandCode 本地代理**:
+kimi-companion 内置的本机反向代理，接收 kimi-code 发往 CommandCode 的流量，补上 CommandCode Session 标识后转发到代理上游，响应原样流回。
+_Avoid_: 网关、中间件、转发器
+
+**代理上游**:
+开启 CommandCode 本地代理之前配置的 CommandCode 上游地址；代理转发与 kimi-companion 的配额抓取都以它为目标，关闭代理时据它还原配置。
+_Avoid_: 真实地址、官方地址（用户可配置自定义上游）
+
 ## 用量
 
 **合并口径**:

@@ -23,6 +23,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 - 自动定时刷新，默认 60s，可在偏好面板调为 30 / 60 / 120s；每次刷新实时查询 Provider 并**增量**读取会话日志，无磁盘缓存。
 - 「更换 OpenCode Go session 标识」：纯手动，点一下就把 `~/.kimi-code/config.toml` 里 `[providers."OpenCode Go".custom_headers].x-opencode-session` 换成新的 UUIDv4（只改这一个键、文本原位替换、`.tmp` 原子写、不备份），弹窗展示旧值 → 新值并自动复制新值到剪贴板；菜单项后缀显示上次更换时间。写入失败时给具体中文原因并保证原文件不动；结果提示「若桌面端未生效，请重启 Kimi Code」。桌面端运行时可能在重写该文件，竞争窗口靠「写前二次读」收窄（决策见 `docs/adr/0018-rotate-opencode-session-header.md`）。
 - 偏好面板为每个 Provider 提供启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里；全部关闭时菜单栏显示 `—`。今日用量是全部会话的合并口径，**不受开关影响**（决策见 `docs/adr/0020-provider-enablement.md`）。
+- 偏好面板的「CommandCode 本地代理」开关：在 `127.0.0.1:48620` 运行本地反向代理，为发往 CommandCode Provider API 的请求按对话补上 `CommandCode-Session-Id`（值取自请求体里的 `prompt_cache_key` / `metadata.user_id`；已有头保留，取不到则原样透传），并托管 `~/.kimi-code/config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`。配额抓取继续直连记录的代理上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`，解析到已停用的 Provider 时显示 `⚠︎停用`。下拉菜单给出可照抄去改配置的中文说明。
 
 ## 清理 session 文件
@@ -72,7 +73,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 
 ## 凭据
 
-凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；本 app 没有自己的凭据存储，不写回该文件、不读 Keychain、不解析 `api_key_env`。唯一的例外是 `Kimi`（见下）。
+凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；本 app 没有自己的凭据存储、不读 Keychain、不解析 `api_key_env`。对 `config.toml` 的写回仅限两个受控键：`[providers."OpenCode Go".custom_headers].x-opencode-session`（「更换 session 标识」，ADR-0018）与 `[providers.CommandCode].base_url`（本地代理开关，ADR-0021）。凭据来源的例外是 `Kimi`（见下）。
 
 ```toml
 default_model = "OpenCode Go/deepseek-v4.1-flash"

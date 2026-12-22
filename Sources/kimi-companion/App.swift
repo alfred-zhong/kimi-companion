@@ -22,6 +22,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshController: RefreshController?
     private var sleepGuard: SleepGuard?
     private var settingsStore: SettingsStore?
+    private var proxyCoordinator: CommandCodeProxyCoordinator?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -35,6 +36,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let fallbackProvider = MenuBarSelection.deriveDefault(fromDefaultModel: initialConfig.config?.defaultModel)
         let settings = SettingsStore(fallbackProvider: fallbackProvider)
         self.settingsStore = settings
+        let proxyCoordinator = CommandCodeProxyCoordinator(store: settings)
+        self.proxyCoordinator = proxyCoordinator
+        let startupProxyAlert = proxyCoordinator.reconcileOnLaunch()
         let sessionRotator = OpenCodeSessionRotator()
         // 停用集合先落进 AppState（首 tick 的抓取集合与首次渲染都读它）；
         // 显式模式下若持久化的选择已被停用，自愈到第一个仍启用的 provider（ADR-0020）。
@@ -58,7 +62,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             sessionsRoot: kimiCodeHome.appendingPathComponent("sessions", isDirectory: true).path,
             sessionIndexPath: kimiCodeHome.appendingPathComponent("session_index.jsonl").path
         )
-        let balanceSource = LiveBalanceSource(config: configSource)
+        let balanceSource = LiveBalanceSource(
+            config: configSource,
+            commandCodeUpstreamOverride: {
+                guard UserDefaults.standard.bool(forKey: SettingsStore.commandCodeProxyEnabledKey) else {
+                    return nil
+                }
+                return UserDefaults.standard.string(forKey: SettingsStore.commandCodeProxyUpstreamKey)
+            }
+        )
         let dailySource = LiveDailyUsageSource(reader: reader)
         let controller = RefreshController(
             balanceSource: balanceSource,
@@ -84,6 +96,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let settings else { return }
                     controller?.updateEnabledProviders(settings.enabledProviders)
+                }
+            },
+            onCommandCodeProxyToggle: { [weak proxyCoordinator] enabled in
+                let alert = enabled
+                    ? proxyCoordinator?.enableFromUI()
+                    : proxyCoordinator?.disableFromUI()
+                if let alert {
+                    MainActor.assumeIsolated {
+                        CommandCodeProxyAlertPresenter.present(alert)
+                    }
                 }
             }
         )
@@ -130,6 +152,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsCtrl.attachStatusBar(bar)
         self.statusBar = bar
+        if let startupProxyAlert {
+            MainActor.assumeIsolated {
+                CommandCodeProxyAlertPresenter.present(startupProxyAlert)
+            }
+        }
     }
 
     /// 菜单栏 accessory 应用无默认主菜单：装一个最小 Edit 菜单，让偏好窗口能响应

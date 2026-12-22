@@ -1,18 +1,20 @@
 # kimi-companion — Agent 手册
 
-> 面向 AI 助手的协作手册，只保留「改了会坏」的约束与导航；缘由见 `docs/adr/0001-0018`（0003 已被 0006 取代，0007 的两条被 0009 取代，0009 的注册表文件被 0016 取代，各篇的写盘备份纪律被 0017 取代），术语见 `GLOSSARY.md`，产品背景见 `CONTEXT.md`。
+> 面向 AI 助手的协作手册，只保留「改了会坏」的约束与导航；缘由见 `docs/adr/0001-0018`、`0021`（0003 已被 0006 取代，0007 的两条被 0009 取代，0009 的注册表文件被 0016 取代，各篇的写盘备份纪律被 0017 取代），术语见 `GLOSSARY.md`，产品背景见 `CONTEXT.md`。
 
 macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展示 kimi-code desktop 所用第三方 provider 的余额 / 配额，加一份**合并口径**的今日 token、发起请求次数与最近 10 次性能（不区分 provider / model）。每 30 / 60 / 120s 刷新（默认 60s）。
 
 - `DeepSeek`：余额 CNY，金额右侧带峰谷字形 ` 峰` / ` 谷`（ADR-0011）；`OpenCode Go`：5h / 7d / 月度三窗口配额，已用百分比（ADR-0010 Amendments 恢复启用；段末可手动更换 session 标识，ADR-0018）；`CommandCode`：5h / 7d / 月度三窗口配额，纯百分比（ADR-0019）；`Kimi`：Moonshot 可用余额 CNY，单行 `余额 ¥49.59`，`available_balance ≤ 0` 追加 ` ⚠`。
+- 偏好设置的「CommandCode 本地代理」开关（ADR-0021）：在 `127.0.0.1:48620` 跑本机反向代理，给发往 CommandCode 的请求补每对话的 `CommandCode-Session-Id`，并托管 `[providers.CommandCode].base_url` 指向本机。代理随 app 存亡，开启期间需保持 kimi-companion 运行。
 - 「菜单栏显示」= 显式选择或用户开启的「自动」（跟随 `default_model`，ADR-0013）。每个受支持 provider 另有一个偏好开关（ADR-0020）：停用后不抓取、不显示，但今日用量仍按合并口径统计。抓取失败永不空白：`?kimi` / `⚠︎<短标签>` / `⚠︎模型` / `⚠︎停用` / `—`，菜单给出可照抄去改配置的中文说明。
 - 有意不支持 first-party `managed:kimi-code`（`api_key` 恒空、走 OAuth，本地 `oauth/usage` 只覆盖该账号）。
 
 ## 硬性不变量
 
-- **凭据**：只读 `~/.kimi-code/config.toml` 的内联 `api_key`（ADR-0002）。通用来源 `[providers.<段名>]`；`[services.moonshot_search]` / `[services.moonshot_fetch]` 是**只服务 `Kimi` 的例外**（ADR-0008），不得扩成通用凭据通道。对 `config.toml` 的**唯一写入例外**是「更换 OpenCode Go session 标识」：只改 `[providers."OpenCode Go".custom_headers].x-opencode-session`（ADR-0018）。其余字段不写回、不读 Keychain、不读 `api_key_env`、不碰 kimi-code 本地 HTTP server（`server/instances/*.json`、`server.token`、`mcp.json`）。
+- **凭据**：只读 `~/.kimi-code/config.toml` 的内联 `api_key`（ADR-0002）。通用来源 `[providers.<段名>]`；`[services.moonshot_search]` / `[services.moonshot_fetch]` 是**只服务 `Kimi` 的例外**（ADR-0008），不得扩成通用凭据通道。对 `config.toml` 的写入只有两个受控键：`[providers."OpenCode Go".custom_headers].x-opencode-session`（「更换 OpenCode Go session 标识」，ADR-0018）与 `[providers.CommandCode].base_url`（CommandCode 本地代理开关，只设为 `http://127.0.0.1:48620` + 原路径或还原为开启前记录的原上游，ADR-0021）。其余字段不写回、不读 Keychain、不读 `api_key_env`、不碰 kimi-code 本地 HTTP server（`server/instances/*.json`、`server.token`、`mcp.json`）。
+- **CommandCode 本地代理**（ADR-0021）：只监听 `127.0.0.1:48620`；只转发**代理上游** `base_url` 路径前缀下的请求（其余 404）；只原样透传请求 / 响应（SSE 逐块，不整包缓冲），不读 `api_key`、不注入凭据、不写日志、不缓存。仅在请求头没有 `CommandCode-Session-Id` 时，从 JSON 体取 `prompt_cache_key`，其次 `metadata.user_id`，校验 1–256 可打印 ASCII 且非 `null`/`undefined` 后补入；已有头保留；取不到 / 不合法**不补、原样转发**（不生成随机值）。代理上游存在 UserDefaults，CommandCode 配额抓取改直连它；开关持久化，开启时代理先起监听再改写配置，任何失败都不留指向本机的 `base_url`（可还原就还原，开关落回关闭并弹窗）。
 - **用量是合并的一份**（ADR-0006 / 0014）：`usage.record`（token）与 `step.begin`（请求次数）无条件求和；`step.end` 只贡献最近 10 次性能观测，token 与请求次数恒 0，**绝不**并入 `TokenStats`。不按 provider / model 分组，`model` / `modelAlias` / `provider` 完全不读。菜单里 provider section 只放余额 / 配额（唯一例外是 OpenCode Go 段末尾的「更换 OpenCode Go session 标识」，ADR-0018），用量块独立成段放在最后。请求次数是**发起**口径（含被中断的尝试），≥「拿到 usage 的调用数」。
-- **无磁盘缓存**：每 tick 实时抓取 + 增量读日志，Read Cursor / 目录项缓存 / 索引提示缓存只在进程内（ADR-0004）；HTTP 走 ephemeral 会话，不写 `~/Library/Caches/<bundle-id>/`。运行期持久化只有 UserDefaults；受控写盘只有清理动作（ADR-0007 / 0009 / 0015）与「更换 OpenCode Go session 标识」（ADR-0018）。
+- **无磁盘缓存**：每 tick 实时抓取 + 增量读日志，Read Cursor / 目录项缓存 / 索引提示缓存只在进程内（ADR-0004）；HTTP / 代理上游走 ephemeral 会话，不写 `~/Library/Caches/<bundle-id>/`。运行期持久化只有 UserDefaults；受控写盘只有清理动作（ADR-0007 / 0009 / 0015）与两个 `config.toml` 键（ADR-0018 / 0021）。
 - **切换 provider 只由用户触发**（ADR-0005 / 0013 / 0020）：来源只有「菜单栏显示」与偏好开关。默认显式选择，`default_model` 推导只在首启用一次；「自动」模式每 tick 解析并写入 `selectedProvider`，解析失败置 `.unknown`（`⚠︎模型`），解析到停用项置 `.unknown` + `.disabledProvider`（`⚠︎停用`）。**绝不因抓取失败 / 健康度切换**；停用当前展示项时才改选第一个仍启用项（用户动作）。
 - **Provider 启用开关**（ADR-0020）：持久化到 UserDefaults `disabledProviders`（rawValue 数组，缺省 = 全启用）。停用 = 不抓取、不做凭据检查、不渲染 section、不进「菜单栏显示」、不留余额状态；启用立即抓一次余额。tick 回包落状态时按**当时**的启用集合过滤，途中被停用的不复活。全停用时菜单栏 `—`、菜单用一行说明替代；`?kimi` 仍压过一切。今日用量 / 最近 N 次性能**不受影响**。
 - **不 shell-out 任何上游 CLI**。新增 provider = 枚举 case + `BalanceProvider.fetch` + 在 `LiveBalanceSource.captureOne` 的穷尽 `switch` 里声明凭据来源（漏了编译失败）。
@@ -30,7 +32,7 @@ macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展�
 - `projects.json` / `file/index.json` 缺失 / 损坏 / 不可写：跳过对应阶段并报原因，绝不重建；session 删除照常。
 - Kimi Code desktop 运行时**只删 session**，跳过工作区与附件（预览与结果都提示「退出后再次清理」）；desktop 监听 `projects.json`，空工作区通常会自动刷新；renderer 缓存未刷新时等一次 resync。
 - `session_index.jsonl` 修剪只摘「有 `sessionDir` 且该目录不存在」的行；墓碑行与不可解析行原样保留；有改动才写，不备份。
-- **绝不触碰**：`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml`（清理流程语境；唯一的写入口是「更换 OpenCode Go session 标识」，ADR-0018）、`server/events/__global__.jsonl`、`file/` 下除 `index.json` 之外的文件。`projects.json` 与 `file/index.json` 是**仅有的两个例外**。`files/` 只删无主 `f_*` blob，不写入、不重命名。
+- **绝不触碰**：`server/instances/`、`server.token`、`mcp.json`、`search-index/`、`sessions/.index-cache/`、`sessions/.index-dirty/`、`workspace-trust/`、`config.toml`（清理流程语境；受控写入口只在 ADR-0018 与 ADR-0021 两个键）、`server/events/__global__.jsonl`、`file/` 下除 `index.json` 之外的文件。`projects.json` 与 `file/index.json` 是**仅有的两个例外**。`files/` 只删无主 `f_*` blob，不写入、不重命名。
 
 ## 架构 / 数据流
 
@@ -38,11 +40,13 @@ macOS 菜单栏常驻 app（LSUIElement，无 Dock 图标，macOS 13+）：展�
 @main KimiCompanion.main → AppDelegate.applicationDidFinishLaunching（DI 全构造器注入，无单例）
   installMainMenu · KimiConfigSource · SettingsStore · WireLogReader
   LiveBalanceSource（已启用 provider 并发各跑一遍；全停用零请求）· LiveDailyUsageSource
-  RefreshController · SessionCleanup · SleepGuard · SettingsWindowController · StatusBarController · OpenCodeSessionRotator
+  RefreshController · SessionCleanup · SleepGuard · SettingsWindowController · StatusBarController · OpenCodeSessionRotator · CommandCodeProxyCoordinator
 
 tick: balanceSource.capture → config.load → 逐 provider[凭据来源 → 凭据检查 → fetch] → BalanceCapture
         → MainActor { state.applyBalance(balanceOutcome(for:)) }
       dailySource.capture → reader.events → aggregator.aggregate → MainActor { applyDaily(snap:err:) }
+代理: Settings 开关 / 启动对账 → CommandCodeProxyConfigurator(planEnable → 起监听 → applyEnable / disable)
+        → CommandCodeProxyServer(127.0.0.1:48620, /provider/v1/*) → ProxyUpstream(ephemeral URLSession) → 上游
 清理: cleanup.scan(now:policy:) → CleanupPlan → CleanupPresenter.previewContent → NSAlert
         → 「确定」→ cleanup.apply(plan:now:allowWorkspaceRemoval: !isDesktopRunning()) → CleanupOutcome → controller.tick()
 ```
@@ -61,7 +65,7 @@ make clean   # rm -rf build .build
 ## 约定
 
 ### 异步 / 状态
-- 不引入 `DispatchQueue` / `actor`（`WireLogReader` 用 `NSLock`，`SleepGuard` 用 `@MainActor`）；fetch 用 `async/await`，回主线程 `await MainActor.run { … }`，Combine 桥接 `MainActor.assumeIsolated`。
+- 不引入 `DispatchQueue` / `actor`（`WireLogReader` 用 `NSLock`，`SleepGuard` 用 `@MainActor`）；**唯一例外**是 `CommandCodeProxyServer` 子系统拥有一个私有串行 `DispatchQueue` 供 `Network.framework` 回调（ADR-0021）。fetch 用 `async/await`，回主线程 `await MainActor.run { … }`，Combine 桥接 `MainActor.assumeIsolated`。
 - tick 用 `Timer.scheduledTimer`（`.common`，50% `tolerance`），每次 fire 包 `Task { @MainActor in await controller.tick() }`；`StatusBarController.init` 额外 fire 一次首 tick。`WireLogReader.events(now:)` 是阻塞 I/O，不在主线程直接调。
 - `AppState`（`ObservableObject, @unchecked Sendable`）9 个 `@Published`：`configMissing` / `balances` / `daily` / `lastDailyError` / `caffeinateSession` / `selectedProvider` / `enabledProviders` / `autoEnabled` / `autoFailure`；修改只经主线程 setter，`balances` / `daily` / `lastDailyError` 值未变不 publish。余额是 per-provider 字典，合并细节封在 `RefreshController.balanceOutcome(for:)`。倒计时不走 `AppState`（菜单侧 in-place 改 `NSMenuItem.title`）。跨任务类型 `Sendable`，跨线程持有者 `@unchecked Sendable` + 命名 setter。
 
@@ -96,16 +100,17 @@ make clean   # rm -rf build .build
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1183 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1302 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
 - `Balance/`：`Providers.swift`（协议 + 三 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
-- `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`OpenCodeSessionRotator`（「更换 OpenCode Go session 标识」：文本外科手术 + 原子写，ADR-0018）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
+- `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`OpenCodeSessionRotator`（「更换 OpenCode Go session 标识」：文本外科手术 + 原子写，ADR-0018）、`CommandCodeProxyConfigurator` + `CommandCodeBaseURLEditor`（托管 `[providers.CommandCode].base_url`：文本外科手术 + 原子写 + fail-safe，ADR-0021）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
+- `Proxy/`：`CommandCodeProxyServer`（Network.framework 本机 HTTP/1.1 反代 + 路由 / header 规则 / 流式响应）、`ProxyUpstream`（上游缝 + ephemeral `URLSession` 客户端）、`CommandCodeSessionIdentity`（`CommandCode-Session-Id` 抽取与校验）、`CommandCodeProxyCoordinator` + `CommandCodeProxyAlert`（开关 / 启动对账 / 弹窗）。
 - `Refresh/`：`LiveSources`（并发抓取，失败隔离）、`SnapshotError`（源协议与结果类型）、`Fakes`（SelfCheck 用）。
 - `Usage/`：`WireLineParser`（事件 → `UsageEvent`）、`WireLogReader`（增量 + 进程内缓存 + 索引提示，ADR-0004）、`DailyUsageAggregator`、`Formatting`（K/M/B）。
 - `SleepGuard/`：`SleepGuard` / `IOPMAssertionAdapter` / `SessionExpiryTimer` / `CountdownTicker` / `CountdownFormatter`。
 - `Cleanup/`：`SessionCleanup`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。
-- `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板：刷新间隔、Provider 启用开关、清理策略）。
-- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.12.0 / build 20，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0020-*.md`。
+- `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板：刷新间隔、Provider 启用开关、CommandCode 本地代理开关、清理策略）。
+- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.14.0 / build 22，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0021-*.md`。
 
 ## 运行 / 工具链
 
@@ -113,14 +118,15 @@ make clean   # rm -rf build .build
 - **构建环境是 Command Line Tools only**，`xcodebuild` 不可用（实测 macOS 27 SDK、Swift 6.4）。链接时两行 `ld: warning: search path '…/CommandLineTools/Developer/…' not found` 是本机 CLT 缺平台目录导致的，**与本仓库无关**（任何 SwiftPM 包都这样）；要消掉就 `sudo mkdir -p /Library/Developer/CommandLineTools/Developer/usr/lib /Library/Developer/CommandLineTools/Developer/Library/Frameworks`，不要往 `Package.swift` 塞 `-Xlinker -w`。
 - **SwiftUI 代码不得依赖宏展开的 API**（`@State` / `@StateObject` / `@Environment` / `@Bindable`）：CLT 下缺 `libSwiftUIMacros.dylib` 会编译失败。视图内可变状态用 `ObservableObject` + `@ObservedObject`。
 - 包管理 SwiftPM，唯一外部依赖 `TOMLKit` 0.6.0（锁定随仓库提交），不新增其他包管理器。签发只做本机 ad-hoc，不做公证；不新增 `LaunchAgent`，app 不自启。
-- provider 请求走 ephemeral `URLSession`，无 ATS 例外，新增端点必须 HTTPS。`Kimi` 端点写死 `api.moonshot.cn`，不经 `normalizeBaseURL`。`OpenCode Go` 的 `base_url` 可能是 OpenAI 兼容地址（`…/inference/go/openai/v1`）：`/usage` 在 `…/inference/go/v1/usage`，拼路径前必须摘掉 `openai` 段，否则 404。
+- provider 请求走 ephemeral `URLSession`，无 ATS 例外，新增出站端点必须 HTTPS。唯一非 HTTPS 的网络地址是 CommandCode 本地代理的本机入站监听 `127.0.0.1:48620`（ADR-0021）；它的上游仍是 HTTPS。`Kimi` 端点写死 `api.moonshot.cn`，不经 `normalizeBaseURL`。`OpenCode Go` 的 `base_url` 可能是 OpenAI 兼容地址（`…/inference/go/openai/v1`）：`/usage` 在 `…/inference/go/v1/usage`，拼路径前必须摘掉 `openai` 段，否则 404。
 
 ## 测试
 
 - 无 XCTest / Swift Testing：测试是 `SelfCheck` 进程级断言，由 `--self-check` 调用（`make test` 等价）。新增断言在 `SelfCheck.run()` 里加 `check("...", cond)`，不要引入 XCTest。
 - 退出码：0 = 全部通过（`[self-check] OK (全部通过)`）；1 = 任意失败（`[self-check] FAIL (N):` + 失败 label）。
-- 覆盖：provider 解码 / URL / 凭据预检、Provider 启用开关（只抓已启用项 / 全停用零请求 / 菜单过滤 / 选择迁移 / 自动停用）、自动模式、`DeepSeekPricing`、用量读取（parser / reader 增量契约 / aggregator）、tick 编排、presenter 渲染与菜单结构、进度条、`SleepGuard`、logo 与 app 图标、清理全流程（含临时目录端到端）、session 标识更换（文本形态 + 临时目录端到端，绝不碰真实 `config.toml`）。
+- 覆盖：provider 解码 / URL / 凭据预检、Provider 启用开关（只抓已启用项 / 全停用零请求 / 菜单过滤 / 选择迁移 / 自动停用）、自动模式、`DeepSeekPricing`、用量读取（parser / reader 增量契约 / aggregator）、tick 编排、presenter 渲染与菜单结构、进度条、`SleepGuard`、logo 与 app 图标、清理全流程（含临时目录端到端）、session 标识更换（文本形态 + 临时目录端到端，绝不碰真实 `config.toml`）、CommandCode 本地代理（session 标识抽取 / header 规则 / 路径前缀 404 / 流式透传 / 错误信封 / 端口占用 / `base_url` 文本手术与还原 / 启动对账 fail-safe / 配额走代理上游，回环测试只用端口 0 与 fake 上游）。
 - 手动烟测：菜单栏余额 / `X%` / logo；「菜单栏显示」切换即时生效且选中者置顶；「自动」跟随 `default_model`，改坏显示 `⚠︎模型` 并能恢复；偏好档位 ~1 tick 生效；阻止休眠变咖啡色胶囊 + ` ☕`；清理点「取消」不删任何东西，确认后目录里不出现任何 `.bak-*`，`projects.json` 里空工作区已移除；删掉 `Kimi` 凭据应见 `⚠︎凭据`。
+- CommandCode 代理烟测：开启开关看弹窗提示与 `config.toml` 的 `base_url` 改成 `http://127.0.0.1:48620/provider/v1`（无 `.bak`），菜单配额仍正常（走记录的上游）；`curl` 或 kimi-code 发一次 `/provider/v1/responses` 看上游收到正确的 `CommandCode-Session-Id` 且 SSE 不晚吐；关闭开关还原 `base_url` 并停监听；在开关开启状态下退出 kimi-companion，kimi-code 的 CommandCode 请求应明确失败；重启 kimi-companion 后启动对账恢复代理或按 fail-safe 落回关闭并弹窗。
 - Provider 开关烟测：逐个关闭看 section / 子菜单 / 菜单栏同步消失；关掉正在展示的那个应改选第一个仍启用项；全关显示 `—` 且菜单只剩说明与用量；自动模式关掉 `default_model` 指向的那家应显示 `⚠︎停用`；重新启用立即出现余额；重启后停用集合仍在；`今日` 数字不随开关变化。
 - **不要**靠覆盖率衡量进度。
 
