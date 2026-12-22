@@ -2,6 +2,7 @@ import Foundation
 
 /// 设置窗口开关 / 启动对账背后的编排（ADR-0021）。
 /// 只跑在主线程；把「计划 → 起监听 → 写配置」的顺序与 fail-safe 集中在一处。
+@MainActor
 final class CommandCodeProxyCoordinator {
 
     struct Alert: Equatable {
@@ -18,6 +19,8 @@ final class CommandCodeProxyCoordinator {
     let configurator: CommandCodeProxyConfigurator
     private let makeServer: (UInt16, String) -> CommandCodeProxyServer?
     private var server: CommandCodeProxyServer?
+    /// 运行期监听意外失败时由 AppDelegate 注入的弹窗回调（已在主线程）。
+    var onRuntimeAlert: ((Alert) -> Void)?
 
     init(
         store: SettingsStore,
@@ -85,7 +88,11 @@ final class CommandCodeProxyCoordinator {
             case .alreadyUpstream:
                 info = "配置里的 base_url 已是代理上游，未改动。"
             case .leftUntouched(let current):
-                info = "配置里的 base_url 当前是 \(current)，不是本机地址，未改动。"
+                if CommandCodeProxyConfigurator.isLocalBaseURL(current, port: port) {
+                    info = "配置里的 base_url 是本机地址（\(current)），但不是托管的代理地址，未改动；本地代理已停止。"
+                } else {
+                    info = "配置里的 base_url 当前是 \(current)，不是本机地址，未改动。"
+                }
             }
             return Alert(title: "已关闭 CommandCode 本地代理", info: info)
         }
@@ -112,11 +119,16 @@ final class CommandCodeProxyCoordinator {
                 restore: true
             )
         }
+        candidate.onRuntimeFailure = { [weak self] detail in
+            Task { @MainActor in
+                self?.handleRuntimeFailure(detail)
+            }
+        }
 
         switch candidate.start(timeout: 3) {
         case .failure(let startFailure):
             candidate.stop()
-            let detail = Self.message(for: startFailure)
+            let detail = Self.message(for: startFailure, port: port)
             return failEnable(
                 message: detail,
                 storedUpstream: plan.upstream,
@@ -126,18 +138,18 @@ final class CommandCodeProxyCoordinator {
             break
         }
 
-        if plan.needsRewrite {
-            switch configurator.applyEnable(plan) {
-            case .failure(let failure):
-                candidate.stop()
-                return failEnable(
-                    message: CommandCodeProxyConfigurator.message(for: failure),
-                    storedUpstream: plan.upstream,
-                    restore: true
-                )
-            case .success:
-                break
-            }
+        // 无论是否需要改写，都复用 applyEnable 的二次校验：plan 与起监听之间配置若被改动，
+        // 这里能拦住并进入 fail-safe（不再出现「已本机路径跳过复核」）。
+        switch configurator.applyEnable(plan) {
+        case .failure(let failure):
+            candidate.stop()
+            return failEnable(
+                message: CommandCodeProxyConfigurator.message(for: failure),
+                storedUpstream: plan.upstream,
+                restore: true
+            )
+        case .success:
+            break
         }
 
         stopServer()
@@ -157,15 +169,61 @@ final class CommandCodeProxyCoordinator {
         storedUpstream: String?,
         restore: Bool = true
     ) -> Result<String?, EnableFailure> {
+        var restoreFailure: String?
         if restore {
             // fail-safe：绝不留下「base_url 指向本机却无人监听」的配置。
-            _ = configurator.disable(storedUpstream: storedUpstream)
+            switch configurator.disable(storedUpstream: storedUpstream) {
+            case .failure(let failure):
+                restoreFailure = CommandCodeProxyConfigurator.message(for: failure)
+            case .success(.restored), .success(.alreadyUpstream):
+                break
+            case .success(.leftUntouched(let current)):
+                if CommandCodeProxyConfigurator.isLocalBaseURL(current, port: port) {
+                    restoreFailure = "配置仍指向本机（\(current)），无法确认原上游地址。"
+                }
+            }
         }
         stopServer()
         store.commandCodeProxyEnabled = false
-        store.commandCodeProxyUpstreamBaseURL = nil
-        store.commandCodeProxyStatus = "未运行：\(message)"
-        return .failure(EnableFailure(message: message))
+        // 还原失败时保留代理上游记录，方便用户 / 下次重试手动恢复；还原成功才清掉。
+        if restoreFailure == nil {
+            store.commandCodeProxyUpstreamBaseURL = nil
+        } else if let storedUpstream {
+            store.commandCodeProxyUpstreamBaseURL = storedUpstream
+        }
+        var combined = message
+        if let restoreFailure {
+            combined += "\n还原 base_url 失败：\(restoreFailure)。请手动检查 config.toml。"
+        }
+        store.commandCodeProxyStatus = "未运行：\(combined)"
+        return .failure(EnableFailure(message: combined))
+    }
+
+    /// 监听 ready 后意外失败：尽力还原配置并停用开关，避免「base_url 指向本机却无人监听」。
+    private func handleRuntimeFailure(_ detail: String) {
+        guard store.commandCodeProxyEnabled || server != nil else { return }
+        let stored = store.commandCodeProxyUpstreamBaseURL
+        let restoreResult = configurator.disable(storedUpstream: stored)
+        stopServer()
+        store.commandCodeProxyEnabled = false
+        var info = "\(detail)。本地代理已停止。"
+        switch restoreResult {
+        case .failure(let failure):
+            info += "\n还原 base_url 失败：\(CommandCodeProxyConfigurator.message(for: failure))。请手动检查 config.toml。"
+            if let stored { store.commandCodeProxyUpstreamBaseURL = stored }
+        case .success(let outcome):
+            store.commandCodeProxyUpstreamBaseURL = nil
+            switch outcome {
+            case .restored(let upstream):
+                info += "\n已把 config.toml 的 base_url 还原为 \(upstream)。若 Kimi Code 未生效请重启 Kimi Code。"
+            case .alreadyUpstream:
+                break
+            case .leftUntouched(let current):
+                info += "\n配置里的 base_url 当前是 \(current)，未改动。"
+            }
+        }
+        store.commandCodeProxyStatus = "已停止：\(detail)"
+        onRuntimeAlert?(Alert(title: "CommandCode 本地代理已停止", info: info))
     }
 
     private func stopServer() {
@@ -173,10 +231,10 @@ final class CommandCodeProxyCoordinator {
         server = nil
     }
 
-    private static func message(for failure: CommandCodeProxyServer.StartFailure) -> String {
+    private static func message(for failure: CommandCodeProxyServer.StartFailure, port: UInt16) -> String {
         switch failure {
         case .invalidPort:
-            return "监听端口无效（\(CommandCodeProxyConfigurator.defaultPort)）。"
+            return "监听端口无效（\(port)）。"
         case .listenerFailed(let detail):
             return detail
         case .timedOut:

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Network
 
 /// 自检入口：纯函数断言 + 集成断言（含 HTTP 解码、增量读取契约、tick 状态机）。
 /// `swift run kimi-companion --self-check` 调用；**不做任何真实网络请求**，也不碰真实 UI。
@@ -4409,6 +4410,24 @@ public enum SelfCheck {
             restoredProxy.commandCodeProxyUpstreamBaseURL = nil
             check("Settings.proxy.clearsUpstream",
                   defaults.object(forKey: SettingsStore.commandCodeProxyUpstreamKey) == nil)
+
+            // 配额抓取 / 代理转发的代理上游解析：关闭 → nil；开启无记录 → 官方默认；开启有记录 → 记录值。
+            defaults.set(false, forKey: SettingsStore.commandCodeProxyEnabledKey)
+            defaults.set("https://custom.example/provider/v1", forKey: SettingsStore.commandCodeProxyUpstreamKey)
+            check("Settings.proxy.overrideDisabledNil",
+                  SettingsStore.commandCodeUpstreamOverride(in: defaults) == nil)
+            defaults.set(true, forKey: SettingsStore.commandCodeProxyEnabledKey)
+            check("Settings.proxy.overrideUsesStored",
+                  SettingsStore.commandCodeUpstreamOverride(in: defaults)
+                  == "https://custom.example/provider/v1")
+            defaults.removeObject(forKey: SettingsStore.commandCodeProxyUpstreamKey)
+            check("Settings.proxy.overrideFallsBackDefault",
+                  SettingsStore.commandCodeUpstreamOverride(in: defaults)
+                  == CommandCodeProxyConfigurator.defaultUpstreamBaseURL)
+            defaults.set("   ", forKey: SettingsStore.commandCodeProxyUpstreamKey)
+            check("Settings.proxy.overrideBlankFallsBackDefault",
+                  SettingsStore.commandCodeUpstreamOverride(in: defaults)
+                  == CommandCodeProxyConfigurator.defaultUpstreamBaseURL)
         }
 
         // MARK: - LogoCatalog / 落地资源
@@ -4622,6 +4641,14 @@ public enum SelfCheck {
             check("Proxy.Config.driftFileUntouched",
                   (try? String(contentsOf: file, encoding: .utf8)) == driftedText)
 
+            let otherLocalText = "[providers.CommandCode]\nbase_url = \"http://127.0.0.1:48620/other\"\n"
+            try? Data(otherLocalText.utf8).write(to: file)
+            check("Proxy.Config.disableOtherLocalLeftUntouched",
+                  configurator.disable(storedUpstream: upstream)
+                    == .success(.leftUntouched(current: "http://127.0.0.1:48620/other")))
+            check("Proxy.Config.otherLocalFileUntouched",
+                  (try? String(contentsOf: file, encoding: .utf8)) == otherLocalText)
+
             let missingKeyText = "[providers.CommandCode]\ntype = \"openai_responses\"\n"
             try? Data(missingKeyText.utf8).write(to: file)
             check("Proxy.Config.planMissingKeyFails",
@@ -4663,6 +4690,7 @@ public enum SelfCheck {
                 var head = ProxyUpstreamResponseHead(statusCode: 200, headers: [])
                 var chunks: [Data] = []
                 var failure: Error?
+                var bodyOverride: ProxyUpstreamBody?
 
                 func configure(
                     head: ProxyUpstreamResponseHead,
@@ -4673,6 +4701,13 @@ public enum SelfCheck {
                     self.head = head
                     self.chunks = chunks
                     self.failure = failure
+                    self.bodyOverride = nil
+                    lock.unlock()
+                }
+
+                func setBodyOverride(_ body: ProxyUpstreamBody?) {
+                    lock.lock()
+                    self.bodyOverride = body
                     lock.unlock()
                 }
 
@@ -4689,20 +4724,24 @@ public enum SelfCheck {
                 }
 
                 func send(_ request: ProxyUpstreamRequest) async throws -> ProxyUpstreamResponse {
-                    let snapshot: (head: ProxyUpstreamResponseHead, chunks: [Data], failure: Error?) = lock.withLock {
+                    let snapshot: (
+                        head: ProxyUpstreamResponseHead,
+                        chunks: [Data],
+                        failure: Error?,
+                        override: ProxyUpstreamBody?
+                    ) = lock.withLock {
                         recorded.append(request)
-                        return (self.head, self.chunks, self.failure)
+                        return (self.head, self.chunks, self.failure, self.bodyOverride)
                     }
                     let head = snapshot.head
                     let chunks = snapshot.chunks
                     if let failure = snapshot.failure { throw failure }
-                    let stream = AsyncThrowingStream<Data, Error> { continuation in
-                        for chunk in chunks { continuation.yield(chunk) }
-                        continuation.finish()
+                    if let override = snapshot.override {
+                        return ProxyUpstreamResponse(head: head, body: override)
                     }
                     return ProxyUpstreamResponse(
                         head: head,
-                        body: ProxyUpstreamBody(stream: stream, cancel: {})
+                        body: ProxyUpstreamBody(chunks: chunks, cancel: {})
                     )
                 }
             }
@@ -4841,11 +4880,22 @@ public enum SelfCheck {
                     check("Proxy.Server.modelsNoSession",
                           fake.requests().first.map { upstreamHeader($0, "CommandCode-Session-Id") == nil } == true)
 
-                    // 6. 前缀之外 404，且不打上游。
+                    // 6. 前缀之外 404，且不打上游；路径穿越（含百分号编码）同样拒绝。
                     fake.resetRequests()
                     let outside = call(makeRequest(path: "/alpha/billing/credits", method: "GET"))
                     check("Proxy.Server.outsideStatus", outside.value?.status == 404)
                     check("Proxy.Server.outsideNoUpstream", fake.requests().isEmpty)
+                    fake.resetRequests()
+                    let traversal = call(makeRequest(
+                        path: "/provider/v1/../alpha/billing/credits", method: "GET"
+                    ))
+                    check("Proxy.Server.traversalRejected", traversal.value?.status == 400)
+                    check("Proxy.Server.traversalNoUpstream", fake.requests().isEmpty)
+                    let encodedTraversal = call(makeRequest(
+                        path: "/provider/v1/%2e%2e/alpha/billing/credits", method: "GET"
+                    ))
+                    check("Proxy.Server.encodedTraversalRejected", encodedTraversal.value?.status == 400)
+                    check("Proxy.Server.encodedTraversalNoUpstream", fake.requests().isEmpty)
 
                     // 7. 上游 4xx 状态码与错误体原样透传。
                     fake.configure(
@@ -4913,7 +4963,90 @@ public enum SelfCheck {
                         check("Proxy.Server.refusedEnvelope", error["code"] as? String == "proxy_upstream_unreachable")
                     } else { check("Proxy.Server.refusedEnvelope", false) }
 
-                    // 9. 端口被占用时第二次 start 失败。
+                    // 9. 客户端在流式中途断开 → 立刻取消上游（不让上游空跑 / 计费）。
+                    final class BlockingBodyState: @unchecked Sendable {
+                        private let lock = NSLock()
+                        private var waiter: CheckedContinuation<Data?, Error>?
+                        private var cancelled = false
+
+                        func next() async throws -> Data? {
+                            try await withCheckedThrowingContinuation { continuation in
+                                lock.lock()
+                                if cancelled {
+                                    lock.unlock()
+                                    continuation.resume(returning: nil)
+                                } else {
+                                    waiter = continuation
+                                    lock.unlock()
+                                }
+                            }
+                        }
+
+                        func cancel() {
+                            lock.lock()
+                            cancelled = true
+                            let pending = waiter
+                            waiter = nil
+                            lock.unlock()
+                            pending?.resume(returning: nil)
+                        }
+
+                        func waitCancelled(timeout: TimeInterval) -> Bool {
+                            let deadline = Date().addingTimeInterval(timeout)
+                            while Date() < deadline {
+                                lock.lock()
+                                let value = cancelled
+                                lock.unlock()
+                                if value { return true }
+                                usleep(5_000)
+                            }
+                            lock.lock()
+                            let value = cancelled
+                            lock.unlock()
+                            return value
+                        }
+                    }
+
+                    let blocker = BlockingBodyState()
+                    fake.configure(
+                        head: ProxyUpstreamResponseHead(statusCode: 200, headers: [
+                            ProxyHeader(name: "Content-Type", value: "text/event-stream"),
+                        ]),
+                        chunks: []
+                    )
+                    fake.setBodyOverride(ProxyUpstreamBody(
+                        next: { try await blocker.next() },
+                        cancel: { blocker.cancel() }
+                    ))
+                    fake.resetRequests()
+                    let rawQueue = DispatchQueue(label: "kimi-companion-selfcheck-proxy-client")
+                    let rawClient = NWConnection(
+                        host: "127.0.0.1",
+                        port: NWEndpoint.Port(rawValue: port)!,
+                        using: .tcp
+                    )
+                    let readySema = DispatchSemaphore(value: 0)
+                    rawClient.stateUpdateHandler = { state in
+                        if case .ready = state { readySema.signal() }
+                    }
+                    rawClient.start(queue: rawQueue)
+                    let rawReady = readySema.wait(timeout: .now() + 2) == .success
+                    check("Proxy.Server.rawClientReady", rawReady)
+                    let rawBody = Data(#"{"prompt_cache_key":"sess-raw"}"#.utf8)
+                    let rawHead = "POST /provider/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: \(rawBody.count)\r\n\r\n"
+                    var rawPayload = Data(rawHead.utf8)
+                    rawPayload.append(rawBody)
+                    let rawSendSema = DispatchSemaphore(value: 0)
+                    rawClient.send(content: rawPayload, completion: .contentProcessed { _ in rawSendSema.signal() })
+                    _ = rawSendSema.wait(timeout: .now() + 2)
+                    let waitDeadline = Date().addingTimeInterval(2)
+                    while fake.requests().isEmpty && Date() < waitDeadline { usleep(5_000) }
+                    check("Proxy.Server.disconnectUpstreamCalled", fake.requests().count == 1)
+                    rawClient.cancel()
+                    check("Proxy.Server.disconnectCancelsUpstream", blocker.waitCancelled(timeout: 2))
+                    fake.resetRequests()
+
+                    // 10. 端口被占用时第二次 start 失败。
                     let second = try? CommandCodeProxyServer(
                         port: port,
                         upstreamBaseURL: "https://upstream.test/provider/v1",
@@ -4965,7 +5098,7 @@ public enum SelfCheck {
                 let response = try await upstreamClient.send(upstreamRequest)
                 var body = Data()
                 var chunks = 0
-                for try await chunk in response.body.stream {
+                while let chunk = try await response.body.next() {
                     body.append(chunk)
                     chunks += 1
                 }
@@ -5062,6 +5195,7 @@ public enum SelfCheck {
             let suite = "kimi-companion-proxy-coord-\(UUID().uuidString)"
             if let defaults = UserDefaults(suiteName: suite) {
                 defer { defaults.removePersistentDomain(forName: suite) }
+                MainActor.assumeIsolated {
                 let store = SettingsStore(defaults: defaults)
                 let coordinator = CommandCodeProxyCoordinator(store: store, port: 0, configPath: file)
 
@@ -5113,6 +5247,33 @@ public enum SelfCheck {
                 check("Proxy.Coord.driftClearsUpstream", driftStore.commandCodeProxyUpstreamBaseURL == nil)
                 check("Proxy.Coord.driftKeepsConfig",
                       (try? String(contentsOf: file, encoding: .utf8)) == driftText)
+
+                // 还原失败：fail-safe 保留代理上游记录、明确提示「还原失败」，不静默吞掉。
+                let readOnlyDir = dir.appendingPathComponent("ro-\(UUID().uuidString)", isDirectory: true)
+                try? fm.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+                let roFile = readOnlyDir.appendingPathComponent("config.toml")
+                let localText = "[providers.CommandCode]\nbase_url = \"\(local)\"\n"
+                try? Data(localText.utf8).write(to: roFile)
+                try? fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
+                defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path) }
+                defaults.set(true, forKey: SettingsStore.commandCodeProxyEnabledKey)
+                defaults.set(upstream, forKey: SettingsStore.commandCodeProxyUpstreamKey)
+                let restoreFailStore = SettingsStore(defaults: defaults)
+                let restoreFailCoordinator = CommandCodeProxyCoordinator(
+                    store: restoreFailStore,
+                    port: 0,
+                    configPath: roFile,
+                    makeServer: { _, _ in nil }
+                )
+                let restoreFailAlert = restoreFailCoordinator.reconcileOnLaunch()
+                check("Proxy.Coord.restoreFailAlert",
+                      restoreFailAlert?.info.contains("还原 base_url 失败") == true)
+                check("Proxy.Coord.restoreFailDisabled", !restoreFailStore.commandCodeProxyEnabled)
+                check("Proxy.Coord.restoreFailKeepsRecord",
+                      restoreFailStore.commandCodeProxyUpstreamBaseURL == upstream)
+                check("Proxy.Coord.restoreFailConfigStillLocal",
+                      (try? String(contentsOf: roFile, encoding: .utf8)) == localText)
+                }
             } else {
                 check("Proxy.Coord.suiteAvailable", false)
             }

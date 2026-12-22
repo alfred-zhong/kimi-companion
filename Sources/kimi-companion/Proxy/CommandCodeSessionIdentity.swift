@@ -1,6 +1,6 @@
 import Foundation
 
-/// CommandCode Provider API 的 per-conversation session 标识（ADR-0021）。
+/// CommandCode Session 标识：CommandCode Provider API 的每对话稳定值（ADR-0021）。
 public enum CommandCodeSessionIdentity {
 
     public static let headerName = "CommandCode-Session-Id"

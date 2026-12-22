@@ -1,6 +1,6 @@
 import Foundation
 
-/// 托管 `[providers.CommandCode].base_url`：开启时代理上游改指本机，关闭时还原（ADR-0021）。
+/// 托管 `[providers.CommandCode].base_url`：开启时把 kimi-code 的 `base_url` 改指本机，关闭时还原（ADR-0021）。
 ///
 /// 写盘沿用 ADR-0017 / 0018：`.tmp` 原子替换、保留权限位、不生成 `.bak`；
 /// 写入前二次读校验，最多 3 次。
@@ -156,8 +156,10 @@ public struct CommandCodeProxyConfigurator: Sendable {
         case .success(let current):
             if Self.isLocalBaseURL(current, port: port) {
                 let upstream = storedUpstream ?? Self.defaultUpstreamBaseURL
-                guard Self.localBaseURL(forUpstream: upstream, port: port) != nil else {
-                    return .failure(.unsupportedUpstream(upstream))
+                guard let expectedLocal = Self.localBaseURL(forUpstream: upstream, port: port),
+                      current == expectedLocal
+                else {
+                    return .success(.leftUntouched(current: current))
                 }
                 return rewriteBaseURL(expectedCurrent: current, newValue: upstream)
                     .map { .restored(upstream: upstream) }

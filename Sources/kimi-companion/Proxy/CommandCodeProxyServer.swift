@@ -19,6 +19,8 @@ public final class CommandCodeProxyServer: @unchecked Sendable {
     let upstreamBaseTrimmed: String
     let basePath: String
     let upstreamClient: any ProxyUpstreamClient
+    /// 监听 ready 后意外失败时通知协调器（队列回调；协调器自行跳主线程）。
+    var onRuntimeFailure: (@Sendable (String) -> Void)?
 
     private let queue = DispatchQueue(label: "com.alfred-zhong.kimi-companion.commandcode-proxy")
     private let lock = NSLock()
@@ -77,15 +79,18 @@ public final class CommandCodeProxyServer: @unchecked Sendable {
         let state = ListenerStartState()
         let semaphore = DispatchSemaphore(value: 0)
         let configuredPort = self.port
-        newListener.stateUpdateHandler = { [weak newListener] stateUpdate in
+        newListener.stateUpdateHandler = { [weak newListener, weak self] stateUpdate in
             switch stateUpdate {
             case .ready:
                 let boundPort = newListener?.port?.rawValue ?? 0
                 if state.resolve(.success(boundPort)) { semaphore.signal() }
             case .failed(let error):
                 newListener?.cancel()
-                if state.resolve(.failure(.listenerFailed("无法监听 127.0.0.1:\(configuredPort)：\(error.localizedDescription)"))) {
+                let detail = "无法监听 127.0.0.1:\(configuredPort)：\(error.localizedDescription)"
+                if state.resolve(.failure(.listenerFailed(detail))) {
                     semaphore.signal()
+                } else {
+                    self?.handleRuntimeListenerFailure(detail)
                 }
             default:
                 break
@@ -135,6 +140,12 @@ public final class CommandCodeProxyServer: @unchecked Sendable {
         lock.unlock()
         currentListener?.cancel()
         for connection in allConnections { connection.cancel() }
+        upstreamClient.shutdown()
+    }
+
+    private func handleRuntimeListenerFailure(_ detail: String) {
+        stop()
+        onRuntimeFailure?(detail)
     }
 
     private func accept(_ connection: NWConnection) {
@@ -320,11 +331,12 @@ enum ProxyHTTPParser {
                     if empty { return .complete(body) }
                 }
             }
-            if body.count + size > maxBodyBytes {
+            if size > maxBodyBytes - body.count {
                 return .badRequest(status: 413, message: "请求体超过 32 MiB")
             }
+            guard size <= buffer.count - index else { return .incomplete }
             let end = index + size
-            guard buffer.count >= end + 2 else { return .incomplete }
+            guard buffer.count >= end, buffer.count - end >= 2 else { return .incomplete }
             body.append(buffer.subdata(in: index..<end))
             index = end + 2
         }
@@ -366,6 +378,8 @@ private final class ProxyClientConnection: @unchecked Sendable {
     let upstreamBaseTrimmed: String
     let basePath: String
     let upstreamClient: any ProxyUpstreamClient
+    /// 监听 ready 后意外失败时通知协调器（队列回调；协调器自行跳主线程）。
+    var onRuntimeFailure: (@Sendable (String) -> Void)?
     var onClose: (() -> Void)?
 
     private var buffer = Data()
@@ -482,11 +496,28 @@ private final class ProxyClientConnection: @unchecked Sendable {
         finishClose()
     }
 
+    /// 请求解析完成后继续保持一次 receive：对端关闭（FIN / RST）时立刻取消上游任务。
+    private func watchForDisconnect() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            if error != nil || isComplete {
+                self.cancelProcessing()
+                return
+            }
+            self.watchForDisconnect()
+        }
+    }
+
     // MARK: 转发
 
     private func beginProcessing(_ request: ParsedProxyRequest) {
+        watchForDisconnect()
         guard let target = Self.splitTarget(request.target) else {
             sendSimpleError(status: 400, message: "请求目标不合法", path: "/")
+            return
+        }
+        guard Self.isSafePath(target.path) else {
+            sendSimpleError(status: 400, message: "请求路径包含不安全的路径段。", path: "/")
             return
         }
         guard let upstreamURL = upstreamURL(path: target.path, query: target.query) else {
@@ -574,7 +605,7 @@ private final class ProxyClientConnection: @unchecked Sendable {
 
         if bodyAllowed {
             try await withTaskCancellationHandler {
-                for try await chunk in body.stream {
+                while let chunk = try await body.next() {
                     try Task.checkCancellation()
                     if chunk.isEmpty { continue }
                     var framed = Data()
@@ -689,6 +720,7 @@ private final class ProxyClientConnection: @unchecked Sendable {
     // MARK: 路由 / 头 / 状态码
 
     private func upstreamURL(path: String, query: String?) -> URL? {
+        if path == "/alpha" || path.hasPrefix("/alpha/") { return nil }
         let suffix: String
         if basePath.isEmpty {
             guard path.hasPrefix("/") else { return nil }
@@ -703,6 +735,21 @@ private final class ProxyClientConnection: @unchecked Sendable {
         var string = upstreamBaseTrimmed + suffix
         if let query { string += "?" + query }
         return URL(string: string)
+    }
+
+    private static func isSafePath(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        if path.contains("\\") { return false }
+        for rawSegment in path.split(separator: "/", omittingEmptySubsequences: false) {
+            if rawSegment.isEmpty { continue }
+            guard let decoded = String(rawSegment).removingPercentEncoding else { return false }
+            if decoded == "." || decoded == ".." { return false }
+            if decoded.contains("/") || decoded.contains("\\") { return false }
+            if decoded.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func splitTarget(_ target: String) -> (path: String, query: String?)? {

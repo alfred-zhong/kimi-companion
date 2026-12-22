@@ -58,6 +58,16 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         !disabledProviders.contains(provider)
     }
 
+    /// CommandCode 本地代理开启时，配额抓取 / 代理转发的**代理上游**地址；
+    /// 开关关闭返回 nil；开启但记录缺失时按 ADR-0021 回退官方默认上游。
+    public static func commandCodeUpstreamOverride(in defaults: UserDefaults = .standard) -> String? {
+        guard defaults.bool(forKey: commandCodeProxyEnabledKey) else { return nil }
+        let stored = defaults.string(forKey: commandCodeProxyUpstreamKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let stored, !stored.isEmpty { return stored }
+        return CommandCodeProxyConfigurator.defaultUpstreamBaseURL
+    }
+
     /// 偏好面板开关的唯一写入口。
     public func setEnabled(_ enabled: Bool, for provider: ProviderID) {
         if enabled {

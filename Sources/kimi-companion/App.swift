@@ -36,9 +36,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let fallbackProvider = MenuBarSelection.deriveDefault(fromDefaultModel: initialConfig.config?.defaultModel)
         let settings = SettingsStore(fallbackProvider: fallbackProvider)
         self.settingsStore = settings
-        let proxyCoordinator = CommandCodeProxyCoordinator(store: settings)
-        self.proxyCoordinator = proxyCoordinator
-        let startupProxyAlert = proxyCoordinator.reconcileOnLaunch()
+        let startupProxyAlert = MainActor.assumeIsolated { () -> CommandCodeProxyCoordinator.Alert? in
+            let coordinator = CommandCodeProxyCoordinator(store: settings)
+            self.proxyCoordinator = coordinator
+            coordinator.onRuntimeAlert = { alert in
+                CommandCodeProxyAlertPresenter.present(alert)
+            }
+            return coordinator.reconcileOnLaunch()
+        }
         let sessionRotator = OpenCodeSessionRotator()
         // 停用集合先落进 AppState（首 tick 的抓取集合与首次渲染都读它）；
         // 显式模式下若持久化的选择已被停用，自愈到第一个仍启用的 provider（ADR-0020）。
@@ -65,10 +70,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let balanceSource = LiveBalanceSource(
             config: configSource,
             commandCodeUpstreamOverride: {
-                guard UserDefaults.standard.bool(forKey: SettingsStore.commandCodeProxyEnabledKey) else {
-                    return nil
-                }
-                return UserDefaults.standard.string(forKey: SettingsStore.commandCodeProxyUpstreamKey)
+                SettingsStore.commandCodeUpstreamOverride(in: .standard)
             }
         )
         let dailySource = LiveDailyUsageSource(reader: reader)
@@ -99,11 +101,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             onCommandCodeProxyToggle: { [weak proxyCoordinator] enabled in
-                let alert = enabled
-                    ? proxyCoordinator?.enableFromUI()
-                    : proxyCoordinator?.disableFromUI()
-                if let alert {
-                    MainActor.assumeIsolated {
+                MainActor.assumeIsolated {
+                    let alert = enabled
+                        ? proxyCoordinator?.enableFromUI()
+                        : proxyCoordinator?.disableFromUI()
+                    if let alert {
                         CommandCodeProxyAlertPresenter.present(alert)
                     }
                 }
