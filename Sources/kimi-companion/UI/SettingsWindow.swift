@@ -11,9 +11,6 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     static let cleanupRetentionDaysKey = "cleanupRetentionDays"
     /// 被停用的 provider（rawValue 数组）。键不存在 / 空数组 = 全部启用（ADR-0020）。
     static let disabledProvidersKey = "disabledProviders"
-    /// 上一次「更换 OpenCode Go session 标识」的时间（ADR-0018）；
-    /// 只用于菜单项后缀，不参与任何判定。
-    static let lastOpenCodeSessionRotationKey = "opencodeSessionLastRotated"
     /// CommandCode 本地代理开关与原上游记录（ADR-0021）。
     static let commandCodeProxyEnabledKey = "commandCodeProxyEnabled"
     static let commandCodeProxyUpstreamKey = "commandCodeProxyUpstreamBaseURL"
@@ -104,18 +101,6 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
                 defaults.set(newValue, forKey: Self.commandCodeProxyUpstreamKey)
             } else {
                 defaults.removeObject(forKey: Self.commandCodeProxyUpstreamKey)
-            }
-        }
-    }
-
-    /// 「上次更换」时间。刻意不是 `@Published`：菜单每次打开都重建，不需要变更通知。
-    public var lastOpenCodeSessionRotation: Date? {
-        get { defaults.object(forKey: Self.lastOpenCodeSessionRotationKey) as? Date }
-        set {
-            if let newValue {
-                defaults.set(newValue, forKey: Self.lastOpenCodeSessionRotationKey)
-            } else {
-                defaults.removeObject(forKey: Self.lastOpenCodeSessionRotationKey)
             }
         }
     }

@@ -44,7 +44,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return coordinator.reconcileOnLaunch()
         }
-        let sessionRotator = OpenCodeSessionRotator()
         // 停用集合先落进 AppState（首 tick 的抓取集合与首次渲染都读它）；
         // 显式模式下若持久化的选择已被停用，自愈到第一个仍启用的 provider（ADR-0020）。
         state.setEnabledProviders(settings.enabledProviders)
@@ -137,19 +136,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     keepCount: settings?.cleanupKeepCount ?? SettingsStore.defaultCleanupKeepCount,
                     retentionDays: settings?.cleanupRetentionDays ?? SettingsStore.defaultCleanupRetentionDays
                 )
-            },
-            onRotateOpenCodeSession: { [weak settings] in
-                switch sessionRotator.rotate() {
-                case .success(let outcome):
-                    // UserDefaults 线程安全；该字段不是 @Published，不需要回主线程。
-                    settings?.lastOpenCodeSessionRotation = Date()
-                    return .rotated(old: outcome.oldValue, new: outcome.newValue)
-                case .failure(let failure):
-                    return .failed(OpenCodeSessionRotator.message(for: failure))
-                }
-            },
-            lastOpenCodeSessionRotation: { [weak settings] in
-                settings?.lastOpenCodeSessionRotation
             }
         )
         settingsCtrl.attachStatusBar(bar)

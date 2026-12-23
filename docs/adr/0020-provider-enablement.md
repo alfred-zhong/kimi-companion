@@ -26,7 +26,7 @@
 - 持久化：UserDefaults 键 `disabledProviders`（rawValue 数组，写入时排序）。**缺省 / 空数组 = 全启用**；未知 rawValue 读取时忽略，初始化不凭空写盘，等用户动开关时再收敛。
 - 抓取：`BalanceSource.capture` 接收本次的已启用集合，只对它们做「凭据来源判定 → 凭据检查 → fetch」。`config.toml` 仍然每 tick 读（`default_model` 与 `?kimi` 需要），全部停用时**零 provider 请求**。
 - 状态：停用即从 `AppState.balances` 丢弃该家状态；重新启用立即触发一次**仅余额**的抓取（不等下个 tick），抓完前显示 `···`。tick 途中被停用的 provider，其回包在落状态时按当时的已启用集合丢弃。
-- 菜单：只渲染已启用 section，选中者仍置顶；停用项段末的「更换 OpenCode Go session 标识」一并消失。「菜单栏显示 ▸」=「自动」+ 已启用项。全停用时用一行「所有 provider 已停用，可在偏好设置中启用」替代全部 section，合并用量块照旧。
+- 菜单：只渲染已启用 section，选中者仍置顶。「菜单栏显示 ▸」=「自动」+ 已启用项。全停用时用一行「所有 provider 已停用，可在偏好设置中启用」替代全部 section，合并用量块照旧。
 - 菜单栏标题优先级：`configMissing("?kimi") > 自动失败("⚠︎模型" / "⚠︎停用") > 显式选中项不可用("—") > 余额 > ⚠︎<短标签> > "···"`。`?kimi` 压过一切，配置是否可读不被开关掩盖。
 - 显式模式：停用当前展示项时，立即改选第一个仍启用的 provider（按 `supported` 相对顺序）并写回 `selectedProvider`；一个都不剩时保持 `.selectedProvider` 不变、渲染 `—`。启动时若恢复出的选择已被停用，自愈到第一个已启用项。全部停用后再启用，改选**刚启用的那个**（连续启用以最后一次为准）。
 - 自动模式：`default_model` 前缀解析**照旧**认出停用项（模型归属是事实），但展示层判定不可用 → `selectedProvider = .unknown` + `MenuBarAutoFailure.disabledProvider(pid)`，菜单栏 `⚠︎停用`，自动项后缀 `· "DeepSeek" 已停用`。不换源、不静默启用、不假装未匹配。

@@ -20,16 +20,10 @@ _Avoid_: 关闭（口语，容易与关闭菜单 / 窗口混淆）、移除（�
 菜单栏当前展示其余额 / 配额的那一个已启用 Provider；由用户在「菜单栏显示」里显式选择，或由「自动」按 `default_model` 解析。
 _Avoid_: 当前 Provider（没说清是展示、抓取还是用量来源）
 
-## OpenCode Go
-
-**Session 标识**:
-kimi-code 请求 OpenCode Go 时附带的 `x-opencode-session` 值，用来标识一串会话；菜单里的「更换 OpenCode Go session 标识」只替换这一个值。
-_Avoid_: 会话 ID（容易与 kimi-code 本地 session 目录混淆）
-
 ## CommandCode
 
 **CommandCode Session 标识**:
-kimi-code 发往 CommandCode Provider API 的每个对话专用的稳定值，经 `CommandCode-Session-Id` 请求头传递；同一对话内不变，下一个对话换新值。与 OpenCode Go 的 Session 标识是两回事。
+kimi-code 发往 CommandCode Provider API 的每个对话专用的稳定值，经 `CommandCode-Session-Id` 请求头传递；同一对话内不变，下一个对话换新值。
 _Avoid_: 共享 UUID（所有对话共用的静态值）、会话 ID（容易与 kimi-code 本地 session 混淆）
 
 **CommandCode 本地代理**:

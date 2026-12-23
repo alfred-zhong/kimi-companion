@@ -4,7 +4,7 @@
 
 ## Status
 
-已采纳（Accepted）。扩展 [0002](0002-credentials-from-config-toml.md) / [0018](0018-rotate-opencode-session-header.md) 的 `config.toml` 可写字段清单（新区：`[providers.CommandCode].base_url` 与开启时记录代理上游）；新增本 app 第一个入站网络服务，并给「不引入 `DispatchQueue` / `actor`」的约定开一个仅限代理子系统的例外。
+已采纳（Accepted）。扩展 [0002](0002-credentials-from-config-toml.md) 的 `config.toml` 可写字段清单（新区：`[providers.CommandCode].base_url` 与开启时记录代理上游）；新增本 app 第一个入站网络服务，并给「不引入 `DispatchQueue` / `actor`」的约定开一个仅限代理子系统的例外。
 
 ## Context
 
@@ -43,4 +43,4 @@
 - kimi-code 默认模型在代理开启期间依赖 kimi-companion 常驻；app 不在时连不上 `127.0.0.1`。监听启动 / 运行期失败的还原若本身写盘失败，会保留代理上游记录并在弹窗里明确要求手动检查 `config.toml`。
 - `config.toml` 可写字段清单新增 `[providers.CommandCode].base_url`（另加 UserDefaults 记录代理上游）。kimi-code 同时重写配置的竞争窗口沿用 0018 的「写前二次读 + 字节一致 + 重试」缩小，不做跨进程锁。
 - 新增本地入站 HTTP 服务器、SSE 流式转发与取消、体解析；`SelfCheck` 需覆盖路由 / 抽取校验 / 头规则 / 配置手术 / 与上游 mock 的端到端流。
-- 术语见 `GLOSSARY.md`：**CommandCode Session 标识**、**CommandCode 本地代理**、**代理上游**；「Session 标识」一词今后只指 OpenCode Go 的那一个。
+- 术语见 `GLOSSARY.md`：**CommandCode Session 标识**、**CommandCode 本地代理**、**代理上游**。

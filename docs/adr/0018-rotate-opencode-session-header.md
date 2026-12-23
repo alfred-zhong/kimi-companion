@@ -1,10 +1,12 @@
 # 0018 — 应用内更换 OpenCode Go 的 `x-opencode-session`
 
+> **已废止**：功能「更换 OpenCode Go session 标识」已整体移除——菜单项、写 `config.toml` 的代码（`OpenCodeSessionRotator`）与 `opencodeSessionLastRotated` 持久化都不再存在；app 对 `config.toml` 的写入口只剩 ADR-0021 的 CommandCode `base_url`。本文保留为历史决策。
+
 菜单里提供「更换 OpenCode Go session 标识」，把 `~/.kimi-code/config.toml` 的 `[providers."OpenCode Go".custom_headers]` 下的 `x-opencode-session` 换成新的 UUID。这是本 app **第一次**写 `config.toml`，范围锁死到这一个键。
 
 ## Status
 
-已采纳（Accepted）。部分修订 [0002](0002-credentials-from-config-toml.md)：该 ADR 的「只读、绝不写回」在凭据语境下仍成立，但不再是整个文件的绝对约束。
+已废止（Removed）：移除该功能，菜单与写盘路径均已删除。原状态：已采纳（Accepted），部分修订 [0002](0002-credentials-from-config-toml.md)：该 ADR 的「只读、绝不写回」在凭据语境下仍成立，但不再是整个文件的绝对约束。
 
 ## Context
 
