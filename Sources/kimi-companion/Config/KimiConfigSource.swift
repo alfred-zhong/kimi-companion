@@ -90,6 +90,7 @@ public enum KimiConfigLoad: Sendable, Equatable {
 /// （`~/.kimi-code/server/instances/*.json`、`server.token`、`mcp.json` 一律不碰）。
 public struct KimiConfigSource: Sendable {
     public let configPath: String
+    private let cache = LoadCache()
 
     public init(homeDir: String = NSHomeDirectory()) {
         self.configPath = "\(homeDir)/.kimi-code/config.toml"
@@ -101,19 +102,33 @@ public struct KimiConfigSource: Sendable {
     }
 
     public func load() -> KimiConfigLoad {
+        let url = URL(fileURLWithPath: configPath)
+        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+              let mtime = values.contentModificationDate
+        else {
+            return .unreadable("未找到 \(configPath)")
+        }
+        let size = UInt64(max(values.fileSize ?? 0, 0))
+        if let cached = cache.lookup(path: configPath, mtime: mtime, size: size) {
+            return cached
+        }
         guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else {
             return .unreadable("未找到 \(configPath)")
         }
         guard let root = try? TOMLTable(string: raw) else {
-            return .malformed
+            let result = KimiConfigLoad.malformed
+            cache.store(path: configPath, mtime: mtime, size: size, result: result)
+            return result
         }
         let providers = Self.parseSections(root["providers"]?.table)
         let services = Self.parseSections(root["services"]?.table)
-        return .loaded(KimiConfig(
+        let result = KimiConfigLoad.loaded(KimiConfig(
             defaultModel: root["default_model"]?.string,
             providers: providers,
             services: services
         ))
+        cache.store(path: configPath, mtime: mtime, size: size, result: result)
+        return result
     }
 
     /// 把一张 TOML 表（`[providers.*]` / `[services.*]`）解析成「段名 → 条目」。
@@ -136,8 +151,38 @@ public struct KimiConfigSource: Sendable {
     }
 }
 
-/// 由已解析的 `KimiConfig` 提供 provider 凭据的 `CredentialSource`。
-///
+/// 单文件 mtime + size 缓存：config.toml 未变化时不重复读盘与 TOML 解析。
+/// `KimiConfigSource` 可能被并发调用（定时 tick 与手动刷新），访问经锁串行化。
+private final class LoadCache: @unchecked Sendable {
+    private struct Entry {
+        let path: String
+        let mtime: Date
+        let size: UInt64
+        let result: KimiConfigLoad
+    }
+
+    private let lock = NSLock()
+    private var entry: Entry?
+
+    func lookup(path: String, mtime: Date, size: UInt64) -> KimiConfigLoad? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry,
+              entry.path == path,
+              entry.mtime == mtime,
+              entry.size == size
+        else { return nil }
+        return entry.result
+    }
+
+    func store(path: String, mtime: Date, size: UInt64, result: KimiConfigLoad) {
+        lock.lock()
+        defer { lock.unlock() }
+        entry = Entry(path: path, mtime: mtime, size: size, result: result)
+    }
+}
+
+/// 由已解析的 `KimiConfig` 提供 provider 凭据的 `CredentialSource`。///
 /// 与 omp-companion 的区别：那边凭据来自偏好面板（UserDefaults），这边只认 config.toml 的内联
 /// `api_key`。协议形状保持不变（`resolve(_ name: String) -> String?`），
 /// 因此 `BalanceProvider` 的实现可以保持平行。

@@ -48,6 +48,8 @@ public final class WireLogReader: @unchecked Sendable {
     private var indexCache: IndexCache?
     /// 索引会话的 `agents/` 目录 mtime：未变就不重新列目录找新 agent。
     private var agentsCache: [String: Date] = [:]
+    /// 最近一次看到的会话结构见证：`""` = `sessionsRoot`，其余键 = 直接子目录（workspace bucket）。
+    private var structureMtimes: [String: Date]?
 
     private struct IndexCache {
         var mtime: Date
@@ -82,13 +84,24 @@ public final class WireLogReader: @unchecked Sendable {
 
     /// 推进所有游标，返回保留窗口内的事件。返回顺序未定义。
     public func events(now: Date = Date()) -> [UsageEvent] {
+        withEvents(now: now) { Array($0) }
+    }
+
+    /// 与 `events(now:)` 同一份读取，但在持有内部锁期间把事件切片交给 `body`，
+    /// 避免每个 tick 把整份今日事件数组复制一次。`body` 执行期间不得重入 `WireLogReader`。
+    public func withEvents<R>(now: Date = Date(), _ body: (ArraySlice<UsageEvent>) throws -> R) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
+        let slice = advanceLocked(now: now)
+        return try body(slice)
+    }
 
+    /// 调用方必须已持有 `lock`。返回 `retained` 的窗口切片（延迟拷贝）。
+    private func advanceLocked(now: Date) -> ArraySlice<UsageEvent> {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionsRoot) else {
             resetAll()
-            return []
+            return retained[retainedHead...]
         }
 
         let boundary = boundaryMs(now: now)
@@ -100,10 +113,12 @@ public final class WireLogReader: @unchecked Sendable {
 
         ticksSinceFullWalk += 1
         let forceFullWalk = ticksSinceFullWalk >= Self.fullWalkEvery
+        let structureChanged = sessionStructureDidChange()
+        let fullWalk = forceFullWalk || structureChanged
 
         var touched: Set<String> = []
         var visitedDirs: Set<String> = []
-        let indexed = forceFullWalk ? nil : indexedSessionDirs()
+        let indexed = fullWalk ? nil : indexedSessionDirs()
         if let indexed, !indexed.isEmpty {
             steadyScan(boundaryMs: boundary, sessionDirs: indexed, touched: &touched)
         } else {
@@ -132,7 +147,37 @@ public final class WireLogReader: @unchecked Sendable {
         }
 
         evict(below: boundary)
-        return Array(retained[retainedHead...])
+        return retained[retainedHead...]
+    }
+
+    /// 会话结构变化见证：只看 `sessionsRoot` 与其直接子目录（workspace bucket）的 mtime。
+    /// 新建 / 删除 session 目录必然改变所属 bucket 的 mtime，新建 / 删除 bucket 会改变根目录
+    /// 的 mtime；因此索引提示还没收录的新会话可在当次 tick 触发一次全树发现，不必等每
+    /// `fullWalkEvery` 次的兜底。未变化的稳态 tick 只多 1 次列目录 + 少量 stat。
+    private func sessionStructureDidChange() -> Bool {
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: sessionsRoot)
+        var current: [String: Date] = [:]
+        if let rootMtime = try? rootURL.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate {
+            current[""] = rootMtime
+        }
+        if let buckets = try? fm.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for bucket in buckets {
+                guard let values = try? bucket.resourceValues(
+                    forKeys: [.contentModificationDateKey, .isDirectoryKey]
+                ), values.isDirectory == true,
+                let mtime = values.contentModificationDate else { continue }
+                current[bucket.lastPathComponent] = mtime
+            }
+        }
+        defer { structureMtimes = current }
+        guard let previous = structureMtimes else { return false }
+        return previous != current
     }
 
     // MARK: - 文件状态
@@ -476,5 +521,6 @@ public final class WireLogReader: @unchecked Sendable {
         ticksSinceFullWalk = 0
         indexCache = nil
         agentsCache.removeAll()
+        structureMtimes = nil
     }
 }

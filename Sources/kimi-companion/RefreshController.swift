@@ -140,11 +140,14 @@ public final class RefreshController: @unchecked Sendable {
         // 抓取集合在主线程快照一次；回包落地时再按当时的集合过滤（见 `balanceOutcome`），
         // 避免 tick 途中被停用的 provider 又把结果显示回来。
         let enabled = await MainActor.run { self.state.enabledProviders }
-        let balanceCapture = await balanceSource.capture(now: now, enabledProviders: enabled)
-        let dailyCapture = await dailySource.capture(now: now)
+        // 余额（网络）与今日用量（本地日志）互不依赖，并发采集；回主线程仍只落一次状态。
+        async let balanceCapture = balanceSource.capture(now: now, enabledProviders: enabled)
+        async let dailyCapture = dailySource.capture(now: now)
+        let balance = await balanceCapture
+        let daily = await dailyCapture
         await MainActor.run {
-            self.state.applyBalance(self.balanceOutcome(for: balanceCapture))
-            self.applyDaily(snap: dailyCapture.0, err: dailyCapture.1)
+            self.state.applyBalance(self.balanceOutcome(for: balance))
+            self.applyDaily(snap: daily.0, err: daily.1)
         }
     }
 

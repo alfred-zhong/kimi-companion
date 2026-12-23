@@ -188,8 +188,15 @@ swift run kimi-companion --self-check
 - `0007-session-cleanup-in-app.md` — 为什么在 app 内直接删文件系统做清理，以及保留策略为何是合取
 - `0008-kimi-balance-scope-and-currency.md` — `Kimi` 余额的范围与币种：为什么端点写死国内站、币种恒为 CNY，以及为什么凭据取自内置工具服务段而非 `[providers.*]`
 - `0009-empty-workspace-cleanup.md` — 为什么允许 Keep Count = 0，以及空工作区注销的基本规则
-- `0016-empty-workspace-cleanup-projects-json.md` — 为什么注销的目标从 `workspaces.json` 换成 `projects.json`（schema v2）
 - `0010-disable-opencode-go.md` — 为什么曾把 OpenCode Go 从 `supported` 摘掉（实现保留），以及恢复启用的方式
 - `0011-deepseek-pricing-period.md` — DeepSeek 峰谷计价的菜单栏 / 菜单标记
 - `0012-selected-provider-first-in-menu.md` — 为什么菜单里把选中的 Provider 置顶，而选择器子菜单保持固定顺序
+- `0013-auto-menubar-provider.md` — 「菜单栏显示」的「自动」模式：跟随 `default_model`，解析失败不做兜底
+- `0014-today-usage-and-recent-performance.md` — 只用今日用量 + 最近 10 次性能，删除近 5h / 12 小时桶
+- `0015-attachment-cleanup.md` — 无主附件的判据、索引改写顺序与跳过条件
+- `0016-empty-workspace-cleanup-projects-json.md` — 为什么注销的目标从 `workspaces.json` 换成 `projects.json`（schema v2）
+- `0017-no-cleanup-backups.md` — 清理写盘为什么不再生成 `.bak` 备份
+- `0018-rotate-opencode-session-header.md` — 应用内更换 OpenCode Go `x-opencode-session`（已废止，相关功能已移除）
+- `0019-command-code-alpha-quota.md` — CommandCode 三窗口配额的数据来源与三处刻意处理
 - `0020-provider-enablement.md` — 为什么偏好设置里要有 Provider 启用开关，以及停用 / 全停用 / 自动模式的边界
+- `0021-commandcode-local-proxy.md` — CommandCode 本地反向代理：补每对话 `CommandCode-Session-Id` 与托管 `base_url`

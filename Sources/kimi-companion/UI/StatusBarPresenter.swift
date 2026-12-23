@@ -368,7 +368,7 @@ public enum StatusBarPresenter {
         items.append(.separator)
 
         // 子菜单固定顺序（自动 + `ProviderID.supported`）：置顶的选择器会让条目在每次点击后跳位。
-        // 自动模式下只有「自动」带 ✓，三个 provider 都不带 —— 两个 ✓ 会互相稀释。
+        // 自动模式下只有「自动」带 ✓，所有 provider 都不带 —— 两个 ✓ 会互相稀释。
         // 解析失败时把原因拼在自动项里（`· 未匹配 "zenmux"` / `· 未设置 default_model`）。
         let autoSuffix = inputs.autoEnabled ? (inputs.autoFailure?.menuSuffix ?? "") : ""
         var sub = [MenuItemSpec(

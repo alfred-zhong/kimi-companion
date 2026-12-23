@@ -100,17 +100,17 @@ make clean   # rm -rf build .build
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift`（1270 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift` + `SelfCheck+*.swift`（1280 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
-- `Balance/`：`Providers.swift`（协议 + 三 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
+- `Balance/`：`Providers.swift`（协议 + 四个 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
 - `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`CommandCodeProxyConfigurator` + `CommandCodeBaseURLEditor`（托管 `[providers.CommandCode].base_url`：文本外科手术 + 原子写 + fail-safe，ADR-0021）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
 - `Proxy/`：`CommandCodeProxyServer`（Network.framework 本机 HTTP/1.1 反代 + 路由 / header 规则 / 流式响应）、`ProxyUpstream`（上游缝 + ephemeral `URLSession` 客户端）、`CommandCodeSessionIdentity`（`CommandCode-Session-Id` 抽取与校验）、`CommandCodeProxyCoordinator` + `CommandCodeProxyAlert`（开关 / 启动对账 / 弹窗）。
 - `Refresh/`：`LiveSources`（并发抓取，失败隔离）、`SnapshotError`（源协议与结果类型）、`Fakes`（SelfCheck 用）。
-- `Usage/`：`WireLineParser`（事件 → `UsageEvent`）、`WireLogReader`（增量 + 进程内缓存 + 索引提示，ADR-0004）、`DailyUsageAggregator`、`Formatting`（K/M/B）。
+- `Usage/`：`WireLineParser`（事件 → `UsageEvent`）、`WireLogReader`（增量 + 进程内缓存 + 索引提示 + 会话结构 mtime 见证，ADR-0004）、`DailyUsageAggregator`、`Formatting`（K/M/B）。
 - `SleepGuard/`：`SleepGuard` / `IOPMAssertionAdapter` / `SessionExpiryTimer` / `CountdownTicker` / `CountdownFormatter`。
-- `Cleanup/`：`SessionCleanup`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。
+- `Cleanup/`：`SessionCleanup` + `SessionCleanup+Workspace.swift` / `SessionCleanup+Attachment.swift`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。
 - `UI/`：`StatusBarController`（`NSStatusItem` + `NSMenu` + `Timer` + Combine，同轮更新合并渲染，峰谷切换点挂一次性 `Timer`，清理编排 + `cleanupInFlight` 重入闸）、`StatusBarPresenter`（纯函数 `renderTitle` / `renderChrome` / `renderMenu`）、`UsageBarMenuItemView`、`CleanupAlertPresenter`（LSUIElement 下自己抢焦点）、`SettingsWindow`（`SettingsStore` + 偏好面板：刷新间隔、Provider 启用开关、CommandCode 本地代理开关、清理策略）。
-- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.14.0 / build 22，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0021-*.md`。
+- `Brand/LogoCatalog.swift`；`Resources/`（`Info.plist` 版本 0.15.0 / build 23，与 `META` 同步；`provider_*.png`；`AppIcon.icns`）；`Tools/make-appicon.swift`（改设计改这里并重新生成 icns）、`Tools/make-provider-logo.swift`（把上游官方图标转成菜单栏 template image：提取白色线条、丢底色）；`docs/adr/0001-0021-*.md`。
 
 ## 运行 / 工具链
 

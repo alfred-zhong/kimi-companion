@@ -13,6 +13,10 @@ public struct DailyUsageAggregator: Sendable {
     public init() {}
 
     public func aggregate(events: [UsageEvent], nowMs: Int64, todayStartMs: Int64) -> DailyUsageSnapshot {
+        aggregate(events: events[...], nowMs: nowMs, todayStartMs: todayStartMs)
+    }
+
+    public func aggregate(events: ArraySlice<UsageEvent>, nowMs: Int64, todayStartMs: Int64) -> DailyUsageSnapshot {
         var today = TokenStats()
         var performances: [(tsMs: Int64, key: String, performance: StepPerformance)] = []
 

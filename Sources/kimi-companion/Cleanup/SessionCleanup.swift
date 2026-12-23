@@ -343,22 +343,22 @@ public struct SessionCleanup: Sendable {
 
     /// `~/.kimi-code/sessions`。
     public var sessionsRoot: URL { kimiCodeHome.appendingPathComponent("sessions", isDirectory: true) }
-    private var eventsDirectory: URL {
+    var eventsDirectory: URL {
         kimiCodeHome.appendingPathComponent("server", isDirectory: true)
             .appendingPathComponent("events", isDirectory: true)
     }
-    private var indexURL: URL { kimiCodeHome.appendingPathComponent("session_index.jsonl") }
-    private var fileHistoryDirectory: URL {
+    var indexURL: URL { kimiCodeHome.appendingPathComponent("session_index.jsonl") }
+    var fileHistoryDirectory: URL {
         kimiCodeHome.appendingPathComponent("file-history", isDirectory: true)
     }
     /// `~/.kimi-code/projects.json`（kimi-code desktop 的工作区注册表，schema v2）。
-    private var projectsURL: URL { kimiCodeHome.appendingPathComponent("projects.json") }
+    var projectsURL: URL { kimiCodeHome.appendingPathComponent("projects.json") }
     /// `~/.kimi-code/files`（聊天附件 blob 仓库；文件名形如 `f_<id>`）。
-    private var attachmentsDirectory: URL {
+    var attachmentsDirectory: URL {
         kimiCodeHome.appendingPathComponent("files", isDirectory: true)
     }
     /// `~/.kimi-code/file/index.json`（附件索引：id / 原名 / media_type / size / created_at）。
-    private var attachmentIndexURL: URL {
+    var attachmentIndexURL: URL {
         kimiCodeHome.appendingPathComponent("file", isDirectory: true)
             .appendingPathComponent("index.json")
     }
@@ -370,7 +370,7 @@ public struct SessionCleanup: Sendable {
         try scanSync(now: now, policy: policy)
     }
 
-    private func scanSync(now: Date, policy: RetentionPolicy) throws -> CleanupPlan {
+    func scanSync(now: Date, policy: RetentionPolicy) throws -> CleanupPlan {
         guard isDirectory(sessionsRoot) else {
             throw SessionCleanupError.sessionsRootMissing(sessionsRoot.path)
         }
@@ -447,438 +447,6 @@ public struct SessionCleanup: Sendable {
         return .delete
     }
 
-    // MARK: - 工作区注册表（projects.json）
-
-    /// 一份已解析的 `projects.json`。
-    private struct WorkspaceCatalog {
-        var raw: [String: Any]
-        var entries: [String: [String: Any]]
-        var deletedIds: [String]
-    }
-
-    /// 注册表条目在清理语义里的形态。
-    private struct WorkspaceRegistryEntry {
-        let id: String
-        let root: String
-        let name: String
-        /// 主 root + `additional_dirs` 的 root key 集合。判断空工作区时只要其中
-        /// 任一 root 仍有 session 就不算空——宁可少删，也不误注销。
-        let relatedRootKeys: Set<String>
-    }
-
-    /// 一个注册工作区的「归属观察集」：命中任一 bucket id 或 root key 都算仍有 session。
-    private struct WorkspaceObservers {
-        let bucketIds: Set<String>
-        let rootKeys: Set<String>
-
-        func contains(_ record: ChatSessionRecord) -> Bool {
-            bucketIds.contains(SessionCleanup.bucketId(of: record.directory))
-                || rootKeys.contains(SessionCleanup.workspaceRootKey(record.workspace))
-        }
-    }
-
-    private struct IndexWorkDir {
-        let bucket: String
-        let workDir: String
-    }
-
-    private struct WorkspaceScanResult {
-        let removals: [WorkspaceRemoval]
-        let staleBucketIds: [String]
-        let issue: String?
-    }
-
-    /// 与 kimi-code desktop 的 `workspaceRootKey()` 对齐：反斜杠转 `/`、去尾部 `/`、
-    /// Windows 形状（盘符 / UNC）转小写；**不**展开 `~`、不解析符号链接、不做 `.`/`..` 归一化。
-    public static func workspaceRootKey(_ root: String) -> String {
-        let slashed = root.replacingOccurrences(of: "\\", with: "/")
-        let windowsShaped = slashed.range(of: #"^([A-Za-z]:/|//)"#, options: .regularExpression) != nil
-        var trimmed = slashed
-        while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
-        if trimmed == "/" { trimmed = "" }
-        return windowsShaped ? trimmed.lowercased() : trimmed
-    }
-
-    private static func bucketId(of sessionDirectory: URL) -> String {
-        sessionDirectory.deletingLastPathComponent().lastPathComponent
-    }
-
-    /// 读 `projects.json`（schema v2）。缺失 / 损坏 / 形状不对都返回 issue
-    /// （调用方跳过工作区移除）；`schema_version` 高于 2 时同样跳过：
-    /// 未知的 schema 可能改变字段语义，宁可不动。
-    private func readWorkspaceCatalog() -> (catalog: WorkspaceCatalog?, issue: String?) {
-        guard FileManager.default.fileExists(atPath: projectsURL.path) else {
-            return (nil, "未找到 \(projectsURL.path)")
-        }
-        guard let data = try? Data(contentsOf: projectsURL) else {
-            return (nil, "无法读取 \(projectsURL.path)")
-        }
-        guard let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return (nil, "\(projectsURL.path) 不是合法的 JSON 对象")
-        }
-        guard let versionValue = raw["schema_version"] else {
-            return (nil, "\(projectsURL.path) 缺少 schema_version 字段")
-        }
-        guard let version = versionValue as? Int else {
-            return (nil, "\(projectsURL.path) 的 schema_version 不是整数")
-        }
-        guard version == 2 else {
-            return (nil, "\(projectsURL.path) 的 schema_version \(version) 不是支持的 2")
-        }
-        guard let projects = raw["projects"] as? [String: [String: Any]] else {
-            return (nil, "\(projectsURL.path) 缺少 projects 字段或含无法解析的条目")
-        }
-        let deleted: [String]
-        if let rawDeleted = raw["deleted_project_ids"] {
-            guard let ids = rawDeleted as? [String] else {
-                return (nil, "\(projectsURL.path) 的 deleted_project_ids 不是字符串数组")
-            }
-            deleted = ids
-        } else {
-            deleted = []
-        }
-        return (WorkspaceCatalog(raw: raw, entries: projects, deletedIds: deleted), nil)
-    }
-
-    /// 把注册表条目解析成清理语义里的形态；`root` 为空的条目跳过（与 desktop 一致）。
-    private func registryEntries(_ catalog: WorkspaceCatalog) -> [WorkspaceRegistryEntry] {
-        var out: [WorkspaceRegistryEntry] = []
-        for (id, entry) in catalog.entries {
-            guard let root = (entry["root"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !root.isEmpty
-            else { continue }
-            var related: Set<String> = [Self.workspaceRootKey(root)]
-            if let additional = entry["additional_dirs"] as? [String] {
-                for dir in additional where !dir.isEmpty {
-                    related.insert(Self.workspaceRootKey(dir))
-                }
-            }
-            let name = (entry["name"] as? String) ?? URL(fileURLWithPath: root).lastPathComponent
-            out.append(WorkspaceRegistryEntry(
-                id: id,
-                root: root,
-                name: name,
-                relatedRootKeys: related
-            ))
-        }
-        return out
-    }
-
-    /// 归属观察集：注册表 alias id + 同 root 的 index bucket id，再加上 `additional_dirs`
-    /// 对应 root 的 index bucket id。附加目录只用于「判空时保守」，**不**参与墓碑。
-    private static func observers(
-        for entries: [WorkspaceRegistryEntry],
-        aliasIds: Set<String>,
-        indexIdsByRoot: [String: Set<String>]
-    ) -> WorkspaceObservers {
-        var rootKeys = Set<String>()
-        for entry in entries { rootKeys.formUnion(entry.relatedRootKeys) }
-        var bucketIds = aliasIds
-        for key in rootKeys { bucketIds.formUnion(indexIdsByRoot[key] ?? []) }
-        return WorkspaceObservers(bucketIds: bucketIds, rootKeys: rootKeys)
-    }
-
-    /// 从 `session_index.jsonl` 取「bucket id + workDir」对；只用于补齐同 root 的 alias id。
-    private func readIndexWorkDirs() -> [IndexWorkDir] {
-        guard let index = SessionIndex.read(at: indexURL) else { return [] }
-        var out: [IndexWorkDir] = []
-        for line in index.lines {
-            guard let dir = line.sessionDir, let workDir = line.workDir else { continue }
-            let bucket = URL(fileURLWithPath: dir).deletingLastPathComponent().lastPathComponent
-            guard !bucket.isEmpty else { continue }
-            out.append(IndexWorkDir(bucket: bucket, workDir: workDir))
-        }
-        return out
-    }
-
-    /// 扫描空工作区：
-    /// - 按注册表 root 去重（同 root 的多个 alias 条目算一个工作区）；
-    /// - 空 = `remaining`（本次删除计划执行后仍存活的 session）里没有任何一个属于该工作区——
-    ///   归属按 alias bucket id、主 root 与 `additional_dirs` 判定；
-    /// - 墓碑列表里仍留有**空** bucket 的 id 单独列为待清理目录。
-    private func scanWorkspaces(remaining: [ChatSessionRecord]) -> WorkspaceScanResult {
-        let loaded = readWorkspaceCatalog()
-        guard let catalog = loaded.catalog else {
-            return WorkspaceScanResult(removals: [], staleBucketIds: [], issue: loaded.issue)
-        }
-        let indexDirs = readIndexWorkDirs()
-
-        var entriesByRoot: [String: [WorkspaceRegistryEntry]] = [:]
-        for entry in registryEntries(catalog) {
-            entriesByRoot[Self.workspaceRootKey(entry.root), default: []].append(entry)
-        }
-
-        var indexIdsByRoot: [String: Set<String>] = [:]
-        for entry in indexDirs {
-            indexIdsByRoot[Self.workspaceRootKey(entry.workDir), default: []].insert(entry.bucket)
-        }
-
-        var removals: [WorkspaceRemoval] = []
-        var registeredIds = Set<String>()
-        for (rootKey, entries) in entriesByRoot {
-            // 展示用 root 优先选不带尾斜杠的条目，再按 id 字典序，保证跨次扫描稳定。
-            let sorted = entries.sorted {
-                let lhsClean = !$0.root.hasSuffix("/") && !$0.root.hasSuffix("\\")
-                let rhsClean = !$1.root.hasSuffix("/") && !$1.root.hasSuffix("\\")
-                if lhsClean != rhsClean { return lhsClean }
-                return $0.id < $1.id
-            }
-            guard let canonical = sorted.first else { continue }
-            var aliasIds = Set(sorted.map(\.id))
-            aliasIds.formUnion(indexIdsByRoot[rootKey] ?? [])
-            registeredIds.formUnion(aliasIds)
-
-            let observers = Self.observers(
-                for: sorted,
-                aliasIds: aliasIds,
-                indexIdsByRoot: indexIdsByRoot
-            )
-            guard !remaining.contains(where: observers.contains) else { continue }
-            removals.append(WorkspaceRemoval(
-                id: canonical.id,
-                root: canonical.root,
-                name: canonical.name,
-                aliasIds: aliasIds.sorted(),
-                rootExists: isDirectory(URL(fileURLWithPath: canonical.root))
-            ))
-        }
-        removals.sort { $0.root < $1.root }
-
-        var stale: [String] = []
-        for id in Set(catalog.deletedIds) where !registeredIds.contains(id) {
-            let bucket = sessionsRoot.appendingPathComponent(id, isDirectory: true)
-            guard isDirectory(bucket), isEmptyDirectoryIgnoringHidden(bucket) else { continue }
-            stale.append(id)
-        }
-        stale.sort()
-
-        return WorkspaceScanResult(removals: removals, staleBucketIds: stale, issue: nil)
-    }
-
-    /// 目录里除隐藏项外没有任何内容（`.DS_Store` 不算内容）。
-    private func isEmptyDirectoryIgnoringHidden(_ url: URL) -> Bool {
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return false }
-        return entries.isEmpty
-    }
-
-    /// 枚举 `sessions/<桶>/<session>`。隐藏项（`.index-cache` / `.index-dirty` / `.DS_Store`）直接跳过。
-    private func collectSessions() throws -> [ChatSessionRecord] {
-        let fm = FileManager.default
-        let buckets: [URL]
-        do {
-            buckets = try fm.contentsOfDirectory(
-                at: sessionsRoot,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            )
-        } catch {
-            throw SessionCleanupError.scanFailed("无法读取 session 目录：\(sessionsRoot.path)")
-        }
-
-        var out: [ChatSessionRecord] = []
-        for bucket in buckets.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard isDirectory(bucket) else { continue }
-            let entries = (try? fm.contentsOfDirectory(
-                at: bucket,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                guard isDirectory(entry) else { continue }
-                let state = Self.readState(entry.appendingPathComponent("state.json"))
-                // 回退链：updatedAt → createdAt → 目录 mtime。
-                let updatedAtMs = state.updatedAtMs ?? Self.directoryMtimeMs(entry) ?? 0
-                out.append(ChatSessionRecord(
-                    id: entry.lastPathComponent,
-                    directory: entry,
-                    workspace: state.cwd ?? bucket.lastPathComponent,
-                    updatedAtMs: updatedAtMs,
-                    byteSize: Self.directorySize(entry)
-                ))
-            }
-        }
-        return out
-    }
-
-    // MARK: - 附件仓库（files/ + file/index.json）
-
-    private struct AttachmentIndexEntry {
-        let id: String
-        let name: String?
-        let createdAtMs: Int64?
-    }
-
-    private struct AttachmentCatalog {
-        var raw: [String: Any]
-        var entries: [AttachmentIndexEntry]
-    }
-
-    private struct AttachmentScanResult {
-        let deletions: [AttachmentRecord]
-        let totalCount: Int
-        let totalBytes: Int
-        let issue: String?
-    }
-
-    /// 读 `file/index.json`；缺失 / 损坏 / 形状不对都返回 issue（调用方跳过整个附件阶段）。
-    private func readAttachmentCatalog() -> (catalog: AttachmentCatalog?, issue: String?) {
-        guard FileManager.default.fileExists(atPath: attachmentIndexURL.path) else {
-            return (nil, "未找到 \(attachmentIndexURL.path)")
-        }
-        guard let data = try? Data(contentsOf: attachmentIndexURL) else {
-            return (nil, "无法读取 \(attachmentIndexURL.path)")
-        }
-        guard let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return (nil, "\(attachmentIndexURL.path) 不是合法的 JSON 对象")
-        }
-        guard let files = raw["files"] as? [Any] else {
-            return (nil, "\(attachmentIndexURL.path) 缺少 files 字段")
-        }
-        let entries: [AttachmentIndexEntry] = files.compactMap { item in
-            guard let entry = item as? [String: Any],
-                  let id = entry["id"] as? String, !id.isEmpty
-            else { return nil }
-            return AttachmentIndexEntry(
-                id: id,
-                name: entry["name"] as? String,
-                createdAtMs: Self.epochMs(entry["created_at"])
-            )
-        }
-        return (AttachmentCatalog(raw: raw, entries: entries), nil)
-    }
-
-    /// 扫描附件：`files/` 里**没有任何现存会话引用**、且 `created_at` 已过 30 分钟保护的 blob。
-    ///
-    /// - Parameter sessions: 本次删除计划执行后仍存活的会话；被删会话的引用不算主人。
-    private func scanAttachments(now: Date, sessions: [ChatSessionRecord]) -> AttachmentScanResult {
-        let fm = FileManager.default
-        let blobs = ((try? fm.contentsOfDirectory(
-            at: attachmentsDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        )) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix("f_") && isRegularFile($0) }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let totalCount = blobs.count
-        let totalBytes = blobs.reduce(0) { $0 + Self.fileSize($1) }
-
-        let loaded = readAttachmentCatalog()
-        guard let catalog = loaded.catalog else {
-            return AttachmentScanResult(deletions: [], totalCount: totalCount, totalBytes: totalBytes, issue: loaded.issue)
-        }
-        let references = referencedAttachmentIds(in: sessions)
-        guard references.complete else {
-            return AttachmentScanResult(
-                deletions: [], totalCount: totalCount, totalBytes: totalBytes,
-                issue: "无法完整读取会话对附件的引用，本次跳过附件回收"
-            )
-        }
-
-        var byId: [String: AttachmentIndexEntry] = [:]
-        for entry in catalog.entries where byId[entry.id] == nil { byId[entry.id] = entry }
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        let protectMs = Int64(RetentionPolicy.protectMinutes) * 60_000
-
-        var deletions: [AttachmentRecord] = []
-        for url in blobs {
-            let id = url.lastPathComponent
-            guard !references.ids.contains(id) else { continue }
-            let entry = byId[id]
-            // 拿不到创建时间就无法证明它「早于保护窗口」：宁可留着。
-            guard let createdAtMs = entry?.createdAtMs ?? Self.mtimeMs(url),
-                  nowMs - createdAtMs >= protectMs
-            else { continue }
-            deletions.append(AttachmentRecord(
-                id: id,
-                file: url,
-                name: entry?.name,
-                byteSize: Self.fileSize(url),
-                createdAtMs: createdAtMs
-            ))
-        }
-        return AttachmentScanResult(
-            deletions: deletions,
-            totalCount: totalCount,
-            totalBytes: totalBytes,
-            issue: nil
-        )
-    }
-
-    /// 现存会话对附件的引用。
-    ///
-    /// 会话里存的是 `f_<id>` 字符串，因此要扫文本：`wire.jsonl` / `media/meta/*.json` /
-    /// `tasks/*/output.log` 等；以 blob id 命名的文件（`media/f_<id>.png`）看文件名即可。
-    /// 任一文本读不全就返回 `complete = false` —— 「少认一条引用」意味着多删一个附件，
-    /// 所以这里宁可整轮跳过。
-    private func referencedAttachmentIds(
-        in sessions: [ChatSessionRecord]
-    ) -> (ids: Set<String>, complete: Bool) {
-        let fm = FileManager.default
-        let textExtensions: Set<String> = ["json", "jsonl", "log", "txt", "md", "ndjson"]
-        var ids = Set<String>()
-        for record in sessions {
-            var walkFailed = false
-            guard let walker = fm.enumerator(
-                at: record.directory,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles],
-                errorHandler: { _, _ in
-                    walkFailed = true
-                    return true
-                }
-            ) else { return (ids, false) }
-            for case let url as URL in walker {
-                if url.lastPathComponent.hasPrefix("f_") {
-                    ids.insert(url.deletingPathExtension().lastPathComponent)
-                }
-                guard textExtensions.contains(url.pathExtension.lowercased()),
-                      (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-                else { continue }
-                guard let data = try? Data(contentsOf: url) else { return (ids, false) }
-                ids.formUnion(Self.attachmentIds(in: data))
-            }
-            if walkFailed { return (ids, false) }
-        }
-        return (ids, true)
-    }
-
-    /// 从字节流里抽 `f_` 开头的 id token（`f_` + ≥8 个十六进制 / 连字符）。
-    ///
-    /// 走字节而不是 `String.range(of:)`：一次清理要扫上百 MB 的 `wire.jsonl`，
-    /// 逐 id 做 `contains` 会退化成 O(候选数 × 日志体积)。
-    private static func attachmentIds(in data: Data) -> Set<String> {
-        var out = Set<String>()
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            let count = raw.count
-            guard count > 10 else { return }
-            var i = 0
-            while i + 1 < count {
-                guard raw[i] == 0x66, raw[i + 1] == 0x5F else {  // "f_"
-                    i += 1
-                    continue
-                }
-                var j = i + 2
-                while j < count {
-                    let b = raw[j]
-                    let isHex = (b >= 0x30 && b <= 0x39)      // 0-9
-                        || (b >= 0x61 && b <= 0x66)           // a-f
-                        || (b >= 0x41 && b <= 0x46)           // A-F
-                    guard isHex || b == 0x2D else { break }   // "-"
-                    j += 1
-                }
-                if j - (i + 2) >= 8 {
-                    out.insert(String(decoding: UnsafeRawBufferPointer(rebasing: raw[i..<j]), as: UTF8.self))
-                }
-                i = max(j, i + 2)
-            }
-        }
-        return out
-    }
-
     // MARK: - 执行
 
     /// 执行一个扫描计划。逐项 best-effort：一个删不掉不影响其余的。
@@ -903,7 +471,7 @@ public struct SessionCleanup: Sendable {
         )
     }
 
-    private func applySync(
+    func applySync(
         plan: CleanupPlan,
         now: Date,
         allowWorkspaceRemoval: Bool,
@@ -986,288 +554,6 @@ public struct SessionCleanup: Sendable {
         )
     }
 
-    // MARK: - 工作区级执行
-
-    private struct WorkspaceApplyResult {
-        var removedWorkspaces = 0
-        var deletedBuckets = 0
-        var deletedLedgers = 0
-        var skipped = 0
-        var issue: String?
-    }
-
-    /// 按「预览后重新读取 + 重新校验」的纪律执行工作区移除（ADR-0009）。
-    /// 不把扫描时的整份快照覆盖回磁盘；只删此刻仍注册、且此刻仍为空的工作区。
-    private func applyWorkspaceRemovals(
-        plan: CleanupPlan,
-        failures: inout [String]
-    ) -> WorkspaceApplyResult {
-        var result = WorkspaceApplyResult()
-        let loaded = readWorkspaceCatalog()
-        guard var catalog = loaded.catalog else {
-            result.issue = loaded.issue
-            return result
-        }
-
-        let currentRecords = (try? collectSessions()) ?? []
-        let indexDirs = readIndexWorkDirs()
-
-        var registryEntriesByRoot: [String: [WorkspaceRegistryEntry]] = [:]
-        for entry in registryEntries(catalog) {
-            registryEntriesByRoot[Self.workspaceRootKey(entry.root), default: []].append(entry)
-        }
-        var indexIdsByRoot: [String: Set<String>] = [:]
-        for entry in indexDirs {
-            indexIdsByRoot[Self.workspaceRootKey(entry.workDir), default: []].insert(entry.bucket)
-        }
-
-        var tombstones = catalog.deletedIds
-        var tombstoneSet = Set(tombstones)
-        var bucketIds = Set<String>()
-
-        for removal in plan.workspaceRemovals {
-            let rootKey = Self.workspaceRootKey(removal.root)
-            guard let currentEntries = registryEntriesByRoot[rootKey], !currentEntries.isEmpty else {
-                // 预览之后已经被 desktop 移除（或没有对应注册条目）：不重复计数。
-                result.skipped += 1
-                continue
-            }
-            var aliasIds = Set(currentEntries.map(\.id))
-            aliasIds.formUnion(indexIdsByRoot[rootKey] ?? [])
-            aliasIds.formUnion(removal.aliasIds)
-
-            let observers = Self.observers(
-                for: currentEntries,
-                aliasIds: aliasIds,
-                indexIdsByRoot: indexIdsByRoot
-            )
-            guard !currentRecords.contains(where: observers.contains) else {
-                result.skipped += 1
-                continue
-            }
-
-            for id in aliasIds {
-                bucketIds.insert(id)
-                if tombstoneSet.insert(id).inserted { tombstones.append(id) }
-            }
-            catalog.entries = catalog.entries.filter { _, entry in
-                guard let root = (entry["root"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !root.isEmpty
-                else { return true }
-                return Self.workspaceRootKey(root) != rootKey
-            }
-            result.removedWorkspaces += 1
-        }
-
-        // 已撤销注册、但磁盘上仍留有空的 bucket：只清目录，不动注册表。
-        var remainingIdsByRoot: [String: Set<String>] = [:]
-        for entry in registryEntries(catalog) {
-            remainingIdsByRoot[Self.workspaceRootKey(entry.root), default: []].insert(entry.id)
-        }
-        var registeredIds = Set<String>()
-        for (rootKey, ids) in remainingIdsByRoot {
-            registeredIds.formUnion(ids)
-            registeredIds.formUnion(indexIdsByRoot[rootKey] ?? [])
-        }
-        for id in Set(catalog.deletedIds).union(plan.staleBucketIds) where !registeredIds.contains(id) {
-            let bucket = sessionsRoot.appendingPathComponent(id, isDirectory: true)
-            guard isDirectory(bucket), isEmptyDirectoryIgnoringHidden(bucket) else { continue }
-            bucketIds.insert(id)
-        }
-
-        let entriesChanged = result.removedWorkspaces > 0
-        let tombstonesChanged = tombstones.count != catalog.deletedIds.count
-        if entriesChanged || tombstonesChanged {
-            guard writeWorkspaceCatalog(catalog, tombstones: tombstones, failures: &failures) else {
-                // 注册表写失败时不继续删 bucket / 账本：宁可留空目录，也不让注册表与磁盘进一步不一致。
-                return result
-            }
-        }
-
-        let fm = FileManager.default
-        for id in bucketIds.sorted() {
-            let bucket = sessionsRoot.appendingPathComponent(id, isDirectory: true)
-            guard isDirectory(bucket), isEmptyDirectoryIgnoringHidden(bucket) else { continue }
-            do {
-                try fm.removeItem(at: bucket)
-                result.deletedBuckets += 1
-            } catch {
-                failures.append("\(bucket.path)（\(error.localizedDescription)）")
-            }
-        }
-
-        for id in bucketIds.sorted() {
-            let ledger = fileHistoryDirectory.appendingPathComponent(id)
-            guard let sessions = Self.readLedgerSessions(ledger), sessions.isEmpty else { continue }
-            do {
-                try fm.removeItem(at: ledger)
-                result.deletedLedgers += 1
-            } catch {
-                failures.append("\(ledger.path)（\(error.localizedDescription)）")
-            }
-        }
-
-        return result
-    }
-
-    /// 原子写 `projects.json`：有改动才调用。只替换 `projects` 与 `deleted_project_ids`，
-    /// `schema_version` / `migration` / `idempotency_keys` 等未知字段原样保留。
-    private func writeWorkspaceCatalog(
-        _ catalog: WorkspaceCatalog,
-        tombstones: [String],
-        failures: inout [String]
-    ) -> Bool {
-        var raw = catalog.raw
-        raw["projects"] = catalog.entries
-        raw["deleted_project_ids"] = tombstones
-        return writeJSON(raw, to: projectsURL, failures: &failures)
-    }
-
-    /// JSON 对象的受控写盘：有改动才调用，`.tmp` 原子替换。
-    /// 写失败时原文件保持不变。
-    private func writeJSON(
-        _ object: [String: Any],
-        to url: URL,
-        failures: inout [String]
-    ) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-            failures.append("\(url.path)（无法序列化）")
-            return false
-        }
-        let fm = FileManager.default
-        let tmp = URL(fileURLWithPath: url.path + ".tmp")
-        do {
-            try data.write(to: tmp)
-            _ = try fm.replaceItemAt(url, withItemAt: tmp)
-        } catch {
-            try? fm.removeItem(at: tmp)
-            failures.append("\(url.path)（写入失败：\(error.localizedDescription)）")
-            return false
-        }
-        return true
-    }
-
-    /// 无对应 session 目录的 `server/events/session_*.jsonl`。
-    ///
-    /// 铁律：`__global__.jsonl` 永不入选（它不以 `session_` 开头），不匹配 `session_*.jsonl`
-    /// 的文件也永不入选。
-    private func orphanEventJournals(liveIds: Set<String>) -> [URL] {
-        let fm = FileManager.default
-        let entries = (try? fm.contentsOfDirectory(
-            at: eventsDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: []
-        )) ?? []
-        return entries.filter { url in
-            let name = url.lastPathComponent
-            guard name.hasPrefix("session_"), name.hasSuffix(".jsonl") else { return false }
-            let stem = String(name.dropLast(".jsonl".count))
-            return !liveIds.contains(stem)
-        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
-    // MARK: - 附件阶段
-
-    private struct AttachmentApplyResult {
-        var deleted = 0
-        var reclaimed = 0
-        var recordsRemoved = 0
-        var skipped = false
-        var issue: String?
-    }
-
-    /// 回收无主附件。
-    ///
-    /// 顺序是**先改索引、再删 blob**：索引写失败就整轮放弃，宁可这一轮不清理，
-    /// 也不留下「索引里有、磁盘上没有」的条目（那正是 desktop UI 里点了就报错的那种）。
-    /// 反过来 blob 删失败只会留下索引里看不到的孤儿文件，下一次扫描还能从目录枚举里发现并删掉。
-    private func applyAttachmentCleanup(
-        plan: CleanupPlan,
-        now: Date,
-        allowed: Bool,
-        failures: inout [String]
-    ) -> AttachmentApplyResult {
-        var result = AttachmentApplyResult()
-        guard !plan.attachmentDeletions.isEmpty || plan.attachmentIssue != nil else { return result }
-
-        guard allowed else {
-            result.skipped = !plan.attachmentDeletions.isEmpty
-            result.issue = plan.attachmentIssue
-            return result
-        }
-        if let issue = plan.attachmentIssue {
-            result.issue = issue
-            return result
-        }
-
-        // 写前重读：预览到执行之间可能已经有会话新建 / 附件新增。
-        let loaded = readAttachmentCatalog()
-        guard let catalog = loaded.catalog else {
-            result.issue = loaded.issue
-            return result
-        }
-        let surviving = (try? collectSessions()) ?? []
-        let references = referencedAttachmentIds(in: surviving)
-        guard references.complete else {
-            result.issue = "无法完整读取会话对附件的引用，本次跳过附件回收"
-            return result
-        }
-
-        var byId: [String: AttachmentIndexEntry] = [:]
-        for entry in catalog.entries where byId[entry.id] == nil { byId[entry.id] = entry }
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        let protectMs = Int64(RetentionPolicy.protectMinutes) * 60_000
-
-        var targets: [AttachmentRecord] = []
-        for candidate in plan.attachmentDeletions {
-            guard !references.ids.contains(candidate.id), isRegularFile(candidate.file) else { continue }
-            guard let createdAtMs = byId[candidate.id]?.createdAtMs ?? Self.mtimeMs(candidate.file),
-                  nowMs - createdAtMs >= protectMs
-            else { continue }
-            targets.append(candidate)
-        }
-        guard !targets.isEmpty else { return result }
-
-        guard let removed = pruneAttachmentIndex(ids: Set(targets.map(\.id)), failures: &failures) else {
-            result.issue = "\(attachmentIndexURL.path) 未改动，本次未删除附件"
-            return result
-        }
-        result.recordsRemoved = removed
-
-        let fm = FileManager.default
-        for target in targets {
-            do {
-                try fm.removeItem(at: target.file)
-                result.deleted += 1
-                result.reclaimed += target.byteSize
-            } catch {
-                failures.append("\(target.file.path)（\(error.localizedDescription)）")
-            }
-        }
-        return result
-    }
-
-    /// 从 `file/index.json` 摘掉被删附件对应的条目；其余字段与条目原样保留。
-    /// 有改动才写，`.tmp` 原子替换；返回摘掉的条目数，失败返回 nil。
-    private func pruneAttachmentIndex(ids: Set<String>, failures: inout [String]) -> Int? {
-        guard let data = try? Data(contentsOf: attachmentIndexURL),
-              var raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let files = raw["files"] as? [Any]
-        else {
-            failures.append("\(attachmentIndexURL.path)（无法读取）")
-            return nil
-        }
-        let kept = files.filter { item in
-            guard let entry = item as? [String: Any], let id = entry["id"] as? String else { return true }
-            return !ids.contains(id)
-        }
-        let removed = files.count - kept.count
-        guard removed > 0 else { return 0 }
-        raw["files"] = kept
-        guard writeJSON(raw, to: attachmentIndexURL, failures: &failures) else { return nil }
-        return removed
-    }
-
     // MARK: - session_index.jsonl
 
     /// 只移除「有 `sessionDir` 字段且该目录已不存在」的行。
@@ -1275,7 +561,7 @@ public struct SessionCleanup: Sendable {
     /// `sessionDir` 不是非空绝对路径的行也原样保留 —— 路径形态不对时无法判定「该目录」是否存在，
     /// 这种情况下保留一行只是留个残条，删掉一行却可能丢掉一个活着的 session。
     /// 有改动才写，`.tmp` 原子替换；写失败时原文件保持不变。
-    private func pruneIndex(failures: inout [String]) -> Int {
+    func pruneIndex(failures: inout [String]) -> Int {
         let fm = FileManager.default
         guard let index = SessionIndex.read(at: indexURL) else { return 0 }
 
@@ -1311,7 +597,7 @@ public struct SessionCleanup: Sendable {
 
     /// `<桶>/<id>` 目录已不存在的条目数（含脚本以前遗留的僵尸条目）。
     /// 解析失败的文件一律不动，也不计入。
-    private func ledgerZombieIds() -> [String] {
+    func ledgerZombieIds() -> [String] {
         let fm = FileManager.default
         let entries = (try? fm.contentsOfDirectory(
             at: fileHistoryDirectory,
@@ -1332,7 +618,7 @@ public struct SessionCleanup: Sendable {
 
     /// 摘掉账本里目录已不存在的条目；全部条目被摘掉时写成 `{"sessions":[]}`（不删文件）。
     /// 有改动才写，原子替换。
-    private func pruneFileHistory(failures: inout [String]) -> Int {
+    func pruneFileHistory(failures: inout [String]) -> Int {
         let fm = FileManager.default
         let entries = (try? fm.contentsOfDirectory(
             at: fileHistoryDirectory,
@@ -1373,22 +659,22 @@ public struct SessionCleanup: Sendable {
 
     // MARK: - 文件系统小工具
 
-    private func sessionDirectory(bucket: String, id: String) -> URL {
+    func sessionDirectory(bucket: String, id: String) -> URL {
         sessionsRoot.appendingPathComponent(bucket, isDirectory: true)
             .appendingPathComponent(id, isDirectory: true)
     }
 
-    private func isDirectory(_ url: URL) -> Bool {
+    func isDirectory(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 
-    private func isRegularFile(_ url: URL) -> Bool {
+    func isRegularFile(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
     }
 
     /// 目录内全部文件的字节数合计（`lstat` 语义，不跟随符号链接）。
-    private static func directorySize(_ url: URL) -> Int {
+    static func directorySize(_ url: URL) -> Int {
         let fm = FileManager.default
         guard let walker = fm.enumerator(
             at: url,
@@ -1406,38 +692,32 @@ public struct SessionCleanup: Sendable {
         return total
     }
 
-    private static func directoryMtimeMs(_ url: URL) -> Int64? {
+    static func directoryMtimeMs(_ url: URL) -> Int64? {
         mtimeMs(url)
     }
 
     /// 文件 / 目录的 mtime（毫秒）。
-    private static func mtimeMs(_ url: URL) -> Int64? {
+    static func mtimeMs(_ url: URL) -> Int64? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let date = attrs[.modificationDate] as? Date
         else { return nil }
         return Int64(date.timeIntervalSince1970 * 1000)
     }
 
-    private static func fileSize(_ url: URL) -> Int {
+    static func fileSize(_ url: URL) -> Int {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return 0 }
         return (attrs[.size] as? NSNumber)?.intValue ?? 0
     }
 
     /// `file/index.json` 的 `created_at`：ISO 8601 字符串（带 / 不带毫秒）或数字 epoch 毫秒。
-    private static func epochMs(_ value: Any?) -> Int64? {
+    static func epochMs(_ value: Any?) -> Int64? {
         if let n = value as? NSNumber { return n.int64Value }
         guard let text = value as? String, !text.isEmpty else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: text) {
-            return Int64(date.timeIntervalSince1970 * 1000)
-        }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: text).map { Int64($0.timeIntervalSince1970 * 1000) }
+        return ISO8601Parser.date(from: text).map { Int64($0.timeIntervalSince1970 * 1000) }
     }
 
     /// `state.json` 的 `cwd` 与毫秒时间戳（`updatedAt` → `createdAt`）。
-    private static func readState(_ url: URL) -> (cwd: String?, updatedAtMs: Int64?) {
+    static func readState(_ url: URL) -> (cwd: String?, updatedAtMs: Int64?) {
         guard let data = try? Data(contentsOf: url),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return (nil, nil) }
@@ -1447,14 +727,14 @@ public struct SessionCleanup: Sendable {
     }
 
     /// 账本文件的 `sessions` 数组；解析失败 / 形状不对 → nil（调用方跳过该文件）。
-    private static func readLedgerSessions(_ url: URL) -> [[String: Any]]? {
+    static func readLedgerSessions(_ url: URL) -> [[String: Any]]? {
         guard let data = try? Data(contentsOf: url),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return nil }
         return root["sessions"] as? [[String: Any]]
     }
 
-    private static func int64Value(_ value: Any?) -> Int64? {
+    static func int64Value(_ value: Any?) -> Int64? {
         if let n = value as? NSNumber { return n.int64Value }
         if let s = value as? String, let i = Int64(s) { return i }
         return nil

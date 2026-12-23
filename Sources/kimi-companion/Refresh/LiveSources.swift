@@ -107,7 +107,8 @@ public struct LiveBalanceSource: BalanceSource {
         }
     }
 
-    /// 把 `HTTPError` 映射到中文状态文案，缺省回退 `error.localizedDescription`。
+    /// 把 `HTTPError` 映射到中文状态文案；`URLError` 的常见网络错误也给出中文短句，
+    /// 其余缺省回退 `error.localizedDescription`。
     public static func humanReadable(_ error: Error) -> String {
         if let http = error as? HTTPError {
             switch http {
@@ -117,6 +118,21 @@ public struct LiveBalanceSource: BalanceSource {
             case .server(let status): return "服务异常 (\(status))"
             case .invalidResponse: return "响应解析失败"
             case .missingCredential: return "凭据缺失"
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut: return "请求超时 (10 秒)"
+            case .notConnectedToInternet: return "网络未连接"
+            case .cannotFindHost, .dnsLookupFailed: return "无法解析服务器地址"
+            case .cannotConnectToHost: return "无法连接服务器"
+            case .networkConnectionLost: return "网络连接中断"
+            case .secureConnectionFailed, .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid:
+                return "TLS 证书校验失败"
+            case .cancelled: return "请求已取消"
+            default: break
             }
         }
         return error.localizedDescription
@@ -134,10 +150,19 @@ public struct LiveDailyUsageSource: DailyUsageSource {
     }
 
     public func capture(now: Date) async -> (DailyUsageSnapshot?, SnapshotError?) {
-        let events = reader.events(now: now)
+        var isDirectory: ObjCBool = false
+        let root = reader.sessionsRoot
+        guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return (nil, .scanError("未找到 session 目录：\(root)"))
+        }
+        guard FileManager.default.isReadableFile(atPath: root) else {
+            return (nil, .scanError("无法读取 session 目录：\(root)"))
+        }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let todayStartMs = reader.todayStartMs(now: now)
-        let snapshot = aggregator.aggregate(events: events, nowMs: nowMs, todayStartMs: todayStartMs)
+        let snapshot = reader.withEvents(now: now) { events in
+            aggregator.aggregate(events: events, nowMs: nowMs, todayStartMs: todayStartMs)
+        }
         return (snapshot, nil)
     }
 }

@@ -91,3 +91,11 @@
 **代价**：多一层对 kimi-code 维护文件的只读依赖；`session_index.jsonl` 目前与磁盘上的会话目录完全一致（96 / 96，含 CLI 口径的 `wd_` bucket 与桌面口径的 `wm_`），但这是实测事实，不是契约——所以兜底不能去掉。
 
 **实测**：steady tick 约 **2–3 ms**（读出索引 + ~300 次 stat），索引变化时才重新解析 23 KB 的 JSONL；索引不可用时回到 35 ms。
+
+### 会话结构 mtime 见证（2026-12-23）
+
+**问题**：索引提示把 steady tick 压到 2–3 ms，但索引尚未收录的新会话最多要等 `fullWalkEvery`（30 次调用，约 30 分钟）的全树兜底才出现。
+
+**决策**：每 tick 额外读取 `sessionsRoot` 及其直接子目录（workspace bucket）的 mtime 作为「会话结构见证」。新建 / 删除 session 目录必然改变所属 bucket 的 mtime，新建 / 删除 bucket 会改变根目录的 mtime；见证变化时当次 tick 走一次 `collect`（目录项缓存仍按各目录 mtime 命中，不强制重列未变目录），即时发现索引未收录的新会话。`fullWalkEvery` 的强制全树 walk 保留，作为「布局外的 `wire.jsonl`」与 mtime 漏报的兜底。
+
+**不变**：`events(now:)` 等价于完整重扫的契约、Read Cursor 的失效阶梯、去重键、mtime 预筛、不落盘。结构化场景下「未进索引的新会话」从「最多延迟一个兜底周期」变为「当次 tick 即可见」；索引提示仍只负责稳态的目录监视集，缺失时静默回退全树 walk。

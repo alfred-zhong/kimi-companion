@@ -96,6 +96,25 @@ func jsonDouble(_ v: Any?) -> Double? {
     return nil
 }
 
+/// 共享的 ISO 8601 解析器：标准格式与带小数秒格式各复用同一个 formatter，避免每次解析
+/// 新建两个 `ISO8601DateFormatter`。解析可能来自并发抓取与后台清理，内部用锁串行化。
+enum ISO8601Parser {
+    private static let lock = NSLock()
+    private static let standardFormatter = ISO8601DateFormatter()
+    private static let fractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    static func date(from text: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let date = standardFormatter.date(from: text) { return date }
+        return fractionalFormatter.date(from: text)
+    }
+}
+
 // MARK: - OpenCode Go
 
 /// OpenCode Go（`opencode.ai/zen/go` 订阅网关）配额 provider：
@@ -223,10 +242,7 @@ public struct OpenCodeGoProvider: BalanceProvider {
     /// ISO 时间戳解析：默认格式先试（`…T12:00:00Z`），失败再试带小数秒
     /// （live 响应形状 `…T13:02:42.270Z`，`ISO8601DateFormatter` 默认解析不了）。
     static func parseISO(_ s: String) -> Date? {
-        if let d = ISO8601DateFormatter().date(from: s) { return d }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: s)
+        ISO8601Parser.date(from: s)
     }
 }
 
