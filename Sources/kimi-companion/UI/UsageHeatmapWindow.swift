@@ -68,7 +68,7 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        hover.hoveredKey = nil
+        hover.clear()
         let view = UsageHeatmapView(
             archive: archive,
             coordinator: coordinator,

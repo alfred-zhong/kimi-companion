@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 extension SelfCheck {
-    // MARK: - 用量热力图模型：网格 / 可见窗口 / 分档 / 文案
+    // MARK: - 用量热力图模型：网格 / 可见窗口 / 分档 / 月份柱状图 / 文案
     static func section47(_ support: SelfCheckSupport) {
         func check(_ name: String, _ cond: Bool) { support.check(name, cond) }
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
@@ -271,6 +271,12 @@ extension SelfCheck {
         )
         check("Heatmap.monthTooltipOrigin.noRoomBelow",
               topOrigin.y == UsageHeatmapModel.tooltipGap)
+        let tallTipSize = CGSize(width: 200, height: 56)
+        let midTallOrigin = UsageHeatmapModel.monthTooltipOrigin(
+            bar: midBar, maxValue: 400, tooltipSize: tallTipSize, chartHeight: chartH
+        )
+        check("Heatmap.monthTooltipOrigin.clampedBottomToChart",
+              midTallOrigin.y == chartH - tallTipSize.height)
         let leftBar = UsageHeatmapModel.MonthBar(
             monthKey: "2026-06", startColumn: 0, endColumn: 2,
             stats: TokenStats(outputTokens: 200), isCurrentMonth: false
@@ -282,7 +288,7 @@ extension SelfCheck {
         check("Heatmap.monthTooltipOrigin.clampedRight",
               UsageHeatmapModel.monthTooltipOrigin(
                   bar: midBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH,
-                  gridWidth: 220
+                  containerWidth: 220
               ).x == 20)
         if let decBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-12" }) {
             check("Heatmap.monthTooltipOrigin.clampedRightOnGrid",
@@ -291,6 +297,23 @@ extension SelfCheck {
                   ).x == UsageHeatmapModel.gridWidth - monthTipSize.width)
         } else {
             check("Heatmap.monthTooltipOrigin.clampedRightOnGrid", false)
+        }
+
+        // 月初：当月周日都落在上个月时，月份标签没有当月条目，仍补一根当月柱不漏算可见日。
+        let monthStart = shanghai(2026, 12, 2, 10, 0)
+        let startSnap = UsageHeatmapModel.render(
+            entries: ["2026-12-01": TokenStats(outputTokens: 77)],
+            now: monthStart
+        )
+        if let decStart = startSnap.monthBars.last {
+            check("Heatmap.monthBars.monthStartAppended",
+                  decStart.monthKey == "2026-12" && decStart.isCurrentMonth
+                  && decStart.startColumn == 52 && decStart.endColumn == 52
+                  && decStart.stats.realConsumptionTokens == 77
+                  && startSnap.monthBars.count == startSnap.monthLabels.count + 1
+                  && startSnap.monthBars.filter { $0.monthKey == "2026-12" }.count == 1)
+        } else {
+            check("Heatmap.monthBars.monthStartAppended", false)
         }
 
         // 扫描按钮与失败文案。

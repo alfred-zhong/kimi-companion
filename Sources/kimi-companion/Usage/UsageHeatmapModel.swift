@@ -98,6 +98,7 @@ public enum UsageHeatmapModel {
         public let visibleKeys: [String]
         public let monthLabels: [MonthLabel]
         public let weekdayLabels: [WeekdayLabel]
+        /// 月份柱状图：按月份标签分带、按自然月汇总可见日用量。
         public let monthBars: [MonthBar]
 
         public init(
@@ -240,32 +241,51 @@ public enum UsageHeatmapModel {
     ) -> [MonthBar] {
         guard !labels.isEmpty else { return [] }
         let visibleSet = Set(visibleKeys)
-        let currentMonth = dayKey(now, calendar: calendar).prefix(7)
-        return labels.enumerated().map { index, label in
+        let currentMonth = String(dayKey(now, calendar: calendar).prefix(7))
+        func stats(forMonth monthKey: String) -> TokenStats {
+            var stats = TokenStats()
+            for key in visibleSet where key.hasPrefix(monthKey) {
+                if let s = entries[key] { stats += s }
+            }
+            return stats
+        }
+        var bars: [MonthBar] = labels.enumerated().map { index, label in
             let endColumn = index + 1 < labels.count ? labels[index + 1].column - 1 : weekCount - 1
             // 标签自然月 = 该标签列周日的日期键前 7 位；汇总按自然月取可见窗口内同月全部日期，
             // 不局限在列带内（跨月初 / 月末的那一周可能同时落进两个标签的列带）。
             let weekStart = grid.first { $0.column == label.column && $0.row == 0 }?.key ?? ""
             let monthKey = String(weekStart.prefix(7))
-            var stats = TokenStats()
-            for key in visibleSet where key.hasPrefix(monthKey) {
-                if let s = entries[key] { stats += s }
-            }
             return MonthBar(
                 monthKey: monthKey,
                 startColumn: label.column,
                 endColumn: endColumn,
-                stats: stats,
-                isCurrentMonth: monthKey == String(currentMonth)
+                stats: stats(forMonth: monthKey),
+                isCurrentMonth: monthKey == currentMonth
             )
         }
+        // 月初那几周若周日都落在上个月，月份标签还没有本月条目：补一根末列本月柱，保证可见日不漏算。
+        if !bars.contains(where: { $0.monthKey == currentMonth }) {
+            let startColumn = min((bars.last?.endColumn ?? -1) + 1, weekCount - 1)
+            bars.append(MonthBar(
+                monthKey: currentMonth,
+                startColumn: startColumn,
+                endColumn: weekCount - 1,
+                stats: stats(forMonth: currentMonth),
+                isCurrentMonth: true
+            ))
+        }
+        return bars
     }
 
     /// 月份悬停气泡：两行，首行 `yyyy-MM · 共 X tokens`，次行请求次数 / ↑输入 / ↓输出 / ⚡缓存读取 / 🎯命中率。
     public static func monthTooltip(monthKey: String, stats: TokenStats) -> String {
+        "\(monthKey) · 共 \(CompactFormatter.format(stats.realConsumptionTokens)) tokens\n" + metricsLine(stats)
+    }
+
+    /// 悬停气泡次行（单日与月份共用）：请求次数 / ↑输入 / ↓输出 / ⚡缓存读取 / 🎯命中率。
+    private static func metricsLine(_ stats: TokenStats) -> String {
         let hit = CompactFormatter.format(Int((stats.cacheHitRate * 100).rounded()))
-        return "\(monthKey) · 共 \(CompactFormatter.format(stats.realConsumptionTokens)) tokens\n"
-            + "请求 \(CompactFormatter.format(stats.requestCount))"
+        return "请求 \(CompactFormatter.format(stats.requestCount))"
             + " · ↑\(CompactFormatter.format(stats.inputTokens))"
             + " · ↓\(CompactFormatter.format(stats.outputTokens))"
             + " · ⚡\(CompactFormatter.format(stats.cacheReadTokens))"
@@ -310,17 +330,34 @@ public enum UsageHeatmapModel {
         maxValue: Int,
         tooltipSize: CGSize,
         chartHeight: CGFloat,
-        gridWidth: CGFloat = gridWidth
+        containerWidth: CGFloat = gridWidth
     ) -> CGPoint {
         let range = monthBandRange(bar)
-        let center = (range.start + range.end) / 2
-        let desiredX = center - tooltipSize.width / 2
-        let x = min(max(desiredX, 0), max(gridWidth - tooltipSize.width, 0))
         let barHeight = monthBarHeight(value: bar.stats.realConsumptionTokens, maxValue: maxValue, chartHeight: chartHeight)
         let top = chartHeight - barHeight
-        let above = top - tooltipSize.height - tooltipGap
-        let y = above >= 0 ? above : top + tooltipGap
-        return CGPoint(x: x, y: min(max(y, 0), max(gridHeight - tooltipSize.height, 0)))
+        return clampedTooltipOrigin(
+            anchorCenterX: (range.start + range.end) / 2,
+            aboveY: top - tooltipSize.height - tooltipGap,
+            belowY: top + tooltipGap,
+            tooltipSize: tooltipSize,
+            containerWidth: containerWidth,
+            containerHeight: chartHeight
+        )
+    }
+
+    /// 悬停气泡定位（单日与月份共用）：水平居中夹紧在容器宽度内，上方空间不足时用下方位置，纵向夹紧在容器高度内。
+    private static func clampedTooltipOrigin(
+        anchorCenterX: CGFloat,
+        aboveY: CGFloat,
+        belowY: CGFloat,
+        tooltipSize: CGSize,
+        containerWidth: CGFloat,
+        containerHeight: CGFloat
+    ) -> CGPoint {
+        let desiredX = anchorCenterX - tooltipSize.width / 2
+        let x = min(max(desiredX, 0), max(containerWidth - tooltipSize.width, 0))
+        let y = aboveY >= 0 ? aboveY : belowY
+        return CGPoint(x: x, y: min(max(y, 0), max(containerHeight - tooltipSize.height, 0)))
     }
 
     // MARK: - 渲染快照
@@ -421,11 +458,14 @@ public enum UsageHeatmapModel {
     ) -> CGPoint {
         let cellX = CGFloat(column) * cellStep
         let cellY = CGFloat(row) * cellStep
-        let desiredX = cellX + cellSize / 2 - tooltipSize.width / 2
-        let x = min(max(desiredX, 0), max(gridWidth - tooltipSize.width, 0))
-        let above = cellY - tooltipSize.height - tooltipGap
-        let y = above >= 0 ? above : cellY + cellSize + tooltipGap
-        return CGPoint(x: x, y: min(max(y, 0), max(gridHeight - tooltipSize.height, 0)))
+        return clampedTooltipOrigin(
+            anchorCenterX: cellX + cellSize / 2,
+            aboveY: cellY - tooltipSize.height - tooltipGap,
+            belowY: cellY + cellSize + tooltipGap,
+            tooltipSize: tooltipSize,
+            containerWidth: gridWidth,
+            containerHeight: gridHeight
+        )
     }
 
     // MARK: - 文案
@@ -433,13 +473,7 @@ public enum UsageHeatmapModel {
     /// 悬停明细：日期、token 总量、请求次数、↑输入、↓输出、⚡缓存读取、🎯命中率。
     public static func tooltip(dayKey: String, stats: TokenStats?) -> String {
         let s = stats ?? TokenStats()
-        let hit = CompactFormatter.format(Int((s.cacheHitRate * 100).rounded()))
-        return "\(dayKey) · 共 \(CompactFormatter.format(s.realConsumptionTokens)) tokens\n"
-            + "请求 \(CompactFormatter.format(s.requestCount))"
-            + " · ↑\(CompactFormatter.format(s.inputTokens))"
-            + " · ↓\(CompactFormatter.format(s.outputTokens))"
-            + " · ⚡\(CompactFormatter.format(s.cacheReadTokens))"
-            + " · 🎯\(hit)%"
+        return "\(dayKey) · 共 \(CompactFormatter.format(s.realConsumptionTokens)) tokens\n" + metricsLine(s)
     }
 
     public static func scanButtonLabel(isScanning: Bool) -> String {
