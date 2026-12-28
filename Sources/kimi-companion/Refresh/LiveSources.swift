@@ -150,13 +150,8 @@ public struct LiveDailyUsageSource: DailyUsageSource {
     }
 
     public func capture(now: Date) async -> (DailyUsageSnapshot?, SnapshotError?) {
-        var isDirectory: ObjCBool = false
-        let root = reader.sessionsRoot
-        guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return (nil, .scanError("未找到 session 目录：\(root)"))
-        }
-        guard FileManager.default.isReadableFile(atPath: root) else {
-            return (nil, .scanError("无法读取 session 目录：\(root)"))
+        if let failure = SessionDirectoryCheck.failure(for: reader.sessionsRoot) {
+            return (nil, failure)
         }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let todayStartMs = reader.todayStartMs(now: now)

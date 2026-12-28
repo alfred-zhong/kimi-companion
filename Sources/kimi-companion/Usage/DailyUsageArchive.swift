@@ -18,15 +18,31 @@ public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.entries = Self.load(from: defaults)
+        let result = Self.load(from: defaults)
+        self.entries = result.entries
+        // 损坏 / 无法解码的载荷在建档时清掉键，不留坏 JSON；下一次写入重新填回。
+        if result.wasCorrupt { defaults.removeObject(forKey: Self.defaultsKey) }
     }
 
-    private static func load(from defaults: UserDefaults) -> [String: TokenStats] {
-        guard let text = defaults.string(forKey: defaultsKey),
-              let data = text.data(using: .utf8),
+    /// 重新从 UserDefaults 读取存档（打开热力图窗口时调用：期间可能被别的写入路径改过）。
+    @discardableResult
+    public func reload() -> Bool {
+        let result = Self.load(from: defaults)
+        if result.wasCorrupt { defaults.removeObject(forKey: Self.defaultsKey) }
+        guard result.entries != entries else { return false }
+        entries = result.entries
+        return true
+    }
+
+    private static func load(from defaults: UserDefaults) -> (entries: [String: TokenStats], wasCorrupt: Bool) {
+        guard let text = defaults.string(forKey: defaultsKey) else { return ([:], false) }
+        guard let data = text.data(using: .utf8),
               let decoded = try? JSONDecoder().decode([String: TokenStats].self, from: data)
-        else { return [:] }
-        return decoded.filter { !$0.value.isEmpty }
+        else {
+            // 损坏 / 无法解码：回退空档，下一次写入重新填回。
+            return ([:], true)
+        }
+        return (decoded.filter { !$0.value.isEmpty }, false)
     }
 
     /// 逐字段取较大值（输入、输出、缓存创建、缓存读取、请求次数各自 max）。
@@ -47,7 +63,7 @@ public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
     }
 
     /// 合并一批「日期 → 用量」（全量扫描结果 / 单日今日值），裁剪到可见窗口。
-    /// 返回是否发生内容变化；内容未变时不写盘、不发布通知。
+    /// 返回是否发生内容变化；内容未变时不写盘、不发布通知（但损坏载荷在读取时已清掉）。
     @discardableResult
     public func merge(_ incoming: [String: TokenStats], now: Date) -> Bool {
         let visible = Set(UsageHeatmapModel.visibleKeys(now: now))

@@ -15,21 +15,16 @@ public struct DailyHistoryScanner: Sendable {
     }
 
     /// 成功返回「`yyyy-MM-dd` → TokenStats」；根目录缺失 / 不可读返回 `.scanError(中文原因)`。
+    /// 阻塞式本地 I/O：调用方负责放到后台执行（`UsageHeatmapCoordinator` 用 `Task.detached`）。
     public func scan() async -> ([String: TokenStats]?, SnapshotError?) {
-        scanSync()
+        if let failure = SessionDirectoryCheck.failure(for: sessionsRoot) {
+            return (nil, failure)
+        }
+        return (scanBlocking(), nil)
     }
 
-    /// 同步实现（供 `scan()` 调用，也便于在非 async 上下文里直接使用）。
-    public func scanSync() -> ([String: TokenStats]?, SnapshotError?) {
+    private func scanBlocking() -> [String: TokenStats] {
         let fm = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: sessionsRoot, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return (nil, .scanError("未找到 session 目录：\(sessionsRoot)"))
-        }
-        guard fm.isReadableFile(atPath: sessionsRoot) else {
-            return (nil, .scanError("无法读取 session 目录：\(sessionsRoot)"))
-        }
-
         var totals: [String: TokenStats] = [:]
         let rootURL = URL(fileURLWithPath: sessionsRoot)
         let rootPrefix = sessionsRoot.hasSuffix("/") ? sessionsRoot : sessionsRoot + "/"
@@ -38,7 +33,7 @@ public struct DailyHistoryScanner: Sendable {
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return (nil, .scanError("无法读取 session 目录：\(sessionsRoot)"))
+            return totals
         }
         for case let url as URL in enumerator {
             guard url.lastPathComponent == "wire.jsonl" else { continue }
@@ -48,12 +43,8 @@ public struct DailyHistoryScanner: Sendable {
                 : url.lastPathComponent
             scanFile(at: url, relPath: relPath, into: &totals)
         }
-        return (totals, nil)
+        return totals
     }
-
-    private static let usageRecordMarker = Data("\"usage.record\"".utf8)
-    private static let stepBeginMarker = Data("\"step.begin\"".utf8)
-    private static let stepEndMarker = Data("\"step.end\"".utf8)
 
     /// 流式逐行读一个文件（256 KB 分块），维护行首字节偏移供 parser 生成稳定去重键。
     private func scanFile(at url: URL, relPath: String, into totals: inout [String: TokenStats]) {
@@ -98,11 +89,8 @@ public struct DailyHistoryScanner: Sendable {
         lineOffset: UInt64,
         into totals: inout [String: TokenStats]
     ) {
+        guard WireLineParser.mayContainUsageEvent(line) else { return }
         let lineData = Data(line)
-        guard lineData.range(of: Self.usageRecordMarker) != nil
-            || lineData.range(of: Self.stepBeginMarker) != nil
-            || lineData.range(of: Self.stepEndMarker) != nil
-        else { return }
         guard let text = String(data: lineData, encoding: .utf8) else { return }
         guard let event = parser.parse(line: text, relPath: relPath, lineOffset: lineOffset) else { return }
         let stats = event.stats
@@ -114,7 +102,7 @@ public struct DailyHistoryScanner: Sendable {
     }
 }
 
-/// `HistoryScanCoordinator` 的扫描缝：测试可替换为计数 / 假扫描器。
+/// 全量扫描的扫描缝（`UsageHeatmapCoordinator` 依赖它，SelfCheck 用假扫描器替换）。
 public protocol DailyHistoryScanning: Sendable {
     func scan() async -> ([String: TokenStats]?, SnapshotError?)
 }

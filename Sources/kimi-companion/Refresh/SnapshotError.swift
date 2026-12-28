@@ -13,6 +13,21 @@ public enum SnapshotError: Error, Sendable, Equatable {
     }
 }
 
+/// 会话日志根目录的可用性检查（`LiveDailyUsageSource` 与 `DailyHistoryScanner` 共用的中文原因）。
+public enum SessionDirectoryCheck {
+    public static func failure(for root: String) -> SnapshotError? {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return .scanError("未找到 session 目录：\(root)")
+        }
+        guard fm.isReadableFile(atPath: root) else {
+            return .scanError("无法读取 session 目录：\(root)")
+        }
+        return nil
+    }
+}
+
 /// 一次余额采集的完整事实。
 ///
 /// `BalanceSource` 只负责采集，不决定状态迁移：每个 provider 各带一份结果，

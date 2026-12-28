@@ -8,9 +8,6 @@ extension SelfCheck {
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             support.shanghai(year, month, day, hour, minute)
         }
-        let now = support.now
-        _ = now
-
         // 钉死到 2026-12-28（周一，Asia/Shanghai 本机时区的自然日）。
         let monday = shanghai(2026, 12, 28, 12, 0)
         let grid = UsageHeatmapModel.grid(now: monday)
@@ -57,12 +54,13 @@ extension SelfCheck {
         check("Heatmap.thresholds.empty", empty == nil)
         let equalThresholds = UsageHeatmapModel.thresholds([700, 700])
         check("Heatmap.thresholds.equal", equalThresholds?.p25 == 700 && equalThresholds?.p75 == 700)
+        let bounds = UsageHeatmapModel.Thresholds(p25: 100, p50: 200, p75: 300)
         check("Heatmap.level.bounds",
-              UsageHeatmapModel.level(value: 0, p25: 100, p50: 200, p75: 300) == 0
-              && UsageHeatmapModel.level(value: 100, p25: 100, p50: 200, p75: 300) == 1
-              && UsageHeatmapModel.level(value: 101, p25: 100, p50: 200, p75: 300) == 2
-              && UsageHeatmapModel.level(value: 300, p25: 100, p50: 200, p75: 300) == 3
-              && UsageHeatmapModel.level(value: 301, p25: 100, p50: 200, p75: 300) == 4)
+              UsageHeatmapModel.level(value: 0, thresholds: bounds) == 0
+              && UsageHeatmapModel.level(value: 100, thresholds: bounds) == 1
+              && UsageHeatmapModel.level(value: 101, thresholds: bounds) == 2
+              && UsageHeatmapModel.level(value: 300, thresholds: bounds) == 3
+              && UsageHeatmapModel.level(value: 301, thresholds: bounds) == 4)
 
         // 可见窗口内只在 4 个非零日有值（分段 1..4），集外日期（窗口前一天 / 未来）不参与。
         let keys = visible
@@ -136,9 +134,6 @@ extension SelfCheck {
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             support.shanghai(year, month, day, hour, minute)
         }
-        let now = support.now
-        _ = now
-
         let suiteName = "kimi-companion-archive-\(UUID().uuidString)"
         let defaults = CountingDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
@@ -218,6 +213,8 @@ extension SelfCheck {
         corruptDefaults.set("{not-json", forKey: DailyUsageArchive.defaultsKey)
         let corruptArchive = DailyUsageArchive(defaults: corruptDefaults)
         check("Archive.corrupt.fallsBackEmpty", corruptArchive.entries.isEmpty)
+        check("Archive.corrupt.keyRemovedOnLoad",
+              corruptDefaults.object(forKey: DailyUsageArchive.defaultsKey) == nil)
         check("Archive.corrupt.canRepopulate",
               corruptArchive.recordToday(TokenStats(outputTokens: 7), now: monday)
               && corruptArchive.entries[todayKey]?.outputTokens == 7)
@@ -231,11 +228,12 @@ extension SelfCheck {
             inputTokens: 8, outputTokens: 9, cacheCreationTokens: 5, cacheReadTokens: 7, requestCount: 2
         ))
 
-        // JSON 载荷形状：顶层是「yyyy-MM-dd → TokenStats」对象。
-        let payload = try? JSONSerialization.jsonObject(with: Data(
-            (defaults.string(forKey: DailyUsageArchive.defaultsKey) ?? "").utf8
-        )) as? [String: Any]
-        _ = payload
+        // 另一实例写入后被同进程长驻对象重读：窗口重开时能读回最新存档。
+        let other = DailyUsageArchive(defaults: defaults)
+        other.recordToday(TokenStats(outputTokens: 999), now: monday)
+        check("Archive.reload.picksUpExternalWrite",
+              archive.reload() && archive.entries[todayKey]?.outputTokens == 999)
+
     }
 }
 
@@ -262,9 +260,6 @@ extension SelfCheck {
             support.shanghai(year, month, day, hour, minute)
         }
         func sync<T: Sendable>(_ op: @escaping @Sendable () async -> T) -> T { support.sync(op) }
-        let now = support.now
-        _ = now
-
         func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }
         func usageLine(_ ts: Int64, input: Int, output: Int, cacheRead: Int = 0, cacheCreation: Int = 0) -> String {
             #"{"type":"usage.record","agentId":"main","model":"DeepSeek/x","usage":{"inputOther":\#(input),"output":\#(output),"inputCacheRead":\#(cacheRead),"inputCacheCreation":\#(cacheCreation)},"usageScope":"turn","time":\#(ts)}"# + "\n"
@@ -356,6 +351,7 @@ extension SelfCheck {
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             support.shanghai(year, month, day, hour, minute)
         }
+        let now = support.now
         func sync<T: Sendable>(_ op: @escaping @Sendable () async -> T) -> T { support.sync(op) }
         func waitUntil(_ predicate: @escaping @Sendable () -> Bool) {
             let deadline = Date().addingTimeInterval(5)
@@ -369,9 +365,6 @@ extension SelfCheck {
             d.removePersistentDomain(forName: name)
             return (d, name)
         }
-        let now = support.now
-        _ = now
-
         // 协调者：单飞（忙碌时重复触发不启动第二个）、成功合并 + 裁剪、失败保留存档并给中文原因。
         let (defaults, suiteName) = makeDefaults("coord")
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -517,6 +510,22 @@ extension SelfCheck {
         errRC.onDailyCaptured = { snap in errArchive.recordToday(snap.today, now: snap.capturedAt) }
         sync { await errRC.tick() }
         check("Tick.errorNoArchive", errArchive.entries.isEmpty && errDefaults.writeCount == 0)
+
+        // 同一轮既返回快照又报错：按「本轮报错不写」处理。
+        let (bothDefaults, bothSuite) = makeDefaults("tick-both")
+        defer { bothDefaults.removePersistentDomain(forName: bothSuite) }
+        let bothArchive = DailyUsageArchive(defaults: bothDefaults)
+        let bothDaily = FakeDailyUsageSource(next: (
+            DailyUsageSnapshot(today: TokenStats(outputTokens: 9), capturedAt: now), .scanError("partial")
+        ))
+        let bothRC = RefreshController(
+            balanceSource: FakeBalanceSource(next: balanceCapture()),
+            dailySource: bothDaily,
+            state: AppState()
+        )
+        bothRC.onDailyCaptured = { snap in bothArchive.recordToday(snap.today, now: snap.capturedAt) }
+        sync { await bothRC.tick() }
+        check("Tick.snapshotWithErrorSkipsArchive", bothArchive.entries.isEmpty && bothDefaults.writeCount == 0)
     }
 }
 
@@ -554,9 +563,6 @@ extension SelfCheck {
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             support.shanghai(year, month, day, hour, minute)
         }
-        let now = support.now
-        _ = now
-
         let pinned = shanghai(2026, 12, 28, 12, 0)
         let daily = DailyUsageSnapshot(
             today: TokenStats(inputTokens: 18_938, outputTokens: 187, cacheReadTokens: 145_024, requestCount: 137),

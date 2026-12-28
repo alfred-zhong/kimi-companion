@@ -46,9 +46,7 @@ public struct WireLineParser: Sendable {
         // 行预过滤：必须含三种行标识之一（一行可达 21 KB，先做零解析的拒否）。
         // `context.append_loop_event` 的其它事件（content.part / tool.call）会通过这一关，
         // 但被下面的 `type` 判定挡掉。
-        guard line.contains("\"usage.record\"")
-            || line.contains("\"step.begin\"")
-            || line.contains("\"step.end\"") else { return nil }
+        guard Self.mayContainUsageEvent(line) else { return nil }
         guard let data = line.data(using: .utf8) else { return nil }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         guard let tsMs = int64Value(json["time"]) else { return nil }
@@ -109,6 +107,24 @@ public struct WireLineParser: Sendable {
             return nil
         }
     }
+
+    /// 行预过滤（零解析）：是否含 `usage.record` / `step.begin` / `step.end` 三种标识之一。
+    /// `WireLineParser.parse` 与 `DailyHistoryScanner` 共用这一份判据，避免两处清单漂移。
+    public static func mayContainUsageEvent(_ line: String) -> Bool {
+        line.contains("\"usage.record\"")
+            || line.contains("\"step.begin\"")
+            || line.contains("\"step.end\"")
+    }
+
+    public static func mayContainUsageEvent(_ line: Data) -> Bool {
+        line.range(of: usageRecordMarker) != nil
+            || line.range(of: stepBeginMarker) != nil
+            || line.range(of: stepEndMarker) != nil
+    }
+
+    private static let usageRecordMarker = Data("\"usage.record\"".utf8)
+    private static let stepBeginMarker = Data("\"step.begin\"".utf8)
+    private static let stepEndMarker = Data("\"step.end\"".utf8)
 
     private func intValue(_ v: Any?) -> Int {
         if let n = v as? NSNumber { return n.intValue }

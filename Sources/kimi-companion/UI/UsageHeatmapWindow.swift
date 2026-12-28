@@ -52,12 +52,14 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
+        // 重开窗口先重读存档（与偏好设置窗口「再次打开时重新读取」同款）。
+        archive.reload()
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = UsageHeatmapView(archive: archive, coordinator: coordinator)
+        let view = UsageHeatmapView(archive: archive, coordinator: coordinator, clock: HeatmapClock())
         let host = NSHostingController(rootView: view)
         let w = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultSize),
@@ -82,6 +84,48 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// 窗口内的时间推进：只在本地自然日变化时发布新时刻，让跨零点的空闲窗口按新「今日」重绘可见窗口。
+/// 用 `ObservableObject` + `Timer`（不引入 `DispatchQueue`）。
+private final class HeatmapClock: ObservableObject {
+    @Published private(set) var now = Date()
+    private var timer: Timer?
+
+    init() {
+        let nextMidnight = UsageHeatmapModel.localCalendar.nextDate(
+            after: Date(),
+            matching: DateComponents(hour: 0, minute: 0, second: 1),
+            matchingPolicy: .nextTime
+        ) ?? Date().addingTimeInterval(60)
+        let timer = Timer(fire: nextMidnight, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.now = Date()
+                self?.scheduleNext()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    deinit { timer?.invalidate() }
+
+    private func scheduleNext() {
+        timer?.invalidate()
+        let nextMidnight = UsageHeatmapModel.localCalendar.nextDate(
+            after: Date(),
+            matching: DateComponents(hour: 0, minute: 0, second: 1),
+            matchingPolicy: .nextTime
+        ) ?? Date().addingTimeInterval(60)
+        let timer = Timer(fire: nextMidnight, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.now = Date()
+                self?.scheduleNext()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+}
+
 /// 热力图窗口内容。
 ///
 /// 刻意不用 `@State` / `@StateObject` / `@Environment` / `@Bindable`：CommandLineTools-only 环境
@@ -90,11 +134,10 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
 private struct UsageHeatmapView: View {
     @ObservedObject var archive: DailyUsageArchive
     @ObservedObject var coordinator: UsageHeatmapCoordinator
-
-    private static let rowLabelWidth: CGFloat = 24
+    @ObservedObject var clock: HeatmapClock
 
     var body: some View {
-        let snapshot = UsageHeatmapModel.render(entries: archive.entries, now: Date())
+        let snapshot = UsageHeatmapModel.render(entries: archive.entries, now: clock.now)
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(snapshot.title)
@@ -118,12 +161,12 @@ private struct UsageHeatmapView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Color.clear.frame(width: Self.rowLabelWidth, height: 10)
+                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 10)
                     MonthLabelsRow(labels: snapshot.monthLabels)
                 }
                 HStack(alignment: .top, spacing: 6) {
                     WeekdayLabelsColumn(labels: snapshot.weekdayLabels)
-                        .frame(width: Self.rowLabelWidth)
+                        .frame(width: HeatmapMetrics.rowLabelWidth)
                     HeatmapGrid(cells: snapshot.cells, entries: archive.entries)
                 }
             }
@@ -145,6 +188,7 @@ private enum HeatmapMetrics {
     static let cellSize: CGFloat = 11
     static let cellSpacing: CGFloat = 3
     static let cellStep: CGFloat = cellSize + cellSpacing
+    static let rowLabelWidth: CGFloat = 24
     static let gridWidth: CGFloat = CGFloat(UsageHeatmapModel.weekCount) * cellSize
         + CGFloat(UsageHeatmapModel.weekCount - 1) * cellSpacing
 }
@@ -170,11 +214,11 @@ private struct WeekdayLabelsColumn: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: HeatmapMetrics.cellSpacing) {
-            ForEach(0..<7, id: \.self) { row in
+            ForEach(0..<UsageHeatmapModel.rowsPerWeek, id: \.self) { row in
                 Text(labels.first { $0.row == row }?.text ?? "")
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
-                    .frame(width: 24, height: HeatmapMetrics.cellSize, alignment: .leading)
+                    .frame(width: HeatmapMetrics.rowLabelWidth, height: HeatmapMetrics.cellSize, alignment: .leading)
             }
         }
     }
@@ -188,7 +232,7 @@ private struct HeatmapGrid: View {
         HStack(alignment: .top, spacing: HeatmapMetrics.cellSpacing) {
             ForEach(0..<UsageHeatmapModel.weekCount, id: \.self) { column in
                 VStack(spacing: HeatmapMetrics.cellSpacing) {
-                    ForEach(0..<7, id: \.self) { row in
+                    ForEach(0..<UsageHeatmapModel.rowsPerWeek, id: \.self) { row in
                         cellView(column: column, row: row)
                     }
                 }
@@ -198,7 +242,7 @@ private struct HeatmapGrid: View {
 
     @ViewBuilder
     private func cellView(column: Int, row: Int) -> some View {
-        let index = column * 7 + row
+        let index = column * UsageHeatmapModel.rowsPerWeek + row
         if index < cells.count {
             let cell = cells[index]
             if cell.isFuture {

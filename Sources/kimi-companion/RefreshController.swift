@@ -236,7 +236,8 @@ public final class RefreshController: @unchecked Sendable {
         } else {
             self.state.setDailyError(nil)
         }
-        if let snap {
+        // 本轮报错时不写档（沿用「快照缺失 / 报错不写」的规则）。
+        if let snap, err == nil {
             onDailyCaptured?(snap)
         }
     }

@@ -106,12 +106,12 @@ make clean   # rm -rf build .build
 
 ## 关键文件
 
-- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift` + `SelfCheck+*.swift`（1280 个 `check(...)`）。
+- `App.swift`（`@main` + DI 装配 + `--self-check` + 最小主菜单，含「编辑」）、`RefreshController.swift`（tick + `AppState` + 自动模式落位）、`SelfCheck.swift` + `SelfCheck+*.swift`（1400 个 `check(...)`）。
 - `Model/Models.swift`：共享值类型（`ProviderID` / `MenuBarSelection` / `BalanceResult` / `QuotaWindow` / `ProviderFailure` / `ProviderBalanceState` / `TokenStats` / `RecentPerformance` / `DailyUsageSnapshot` / `RefreshInterval` …）。
 - `Balance/`：`Providers.swift`（协议 + 四个 provider + `BalanceRegistry` + `normalizeBaseURL` + `jsonDouble`）、`CredentialSource`（`[providers.*]` / `[services.*]`）、`HTTPClient`（仅 HTTPS，ephemeral）、`BalanceFormatter`、`DeepSeekPricing`（ADR-0011，固定 `Asia/Shanghai`，内置 2026 / 2027 节假日表）。
 - `Config/`：`KimiConfigSource`（`config.toml` 读取 + `TomlCredentialSource`）、`CommandCodeProxyConfigurator` + `CommandCodeBaseURLEditor`（托管 `[providers.CommandCode].base_url`：文本外科手术 + 原子写 + fail-safe，ADR-0021）、`SessionIndex`（`session_index.jsonl` 只读视图，原始行逐字保留）。
 - `Proxy/`：`CommandCodeProxyServer`（Network.framework 本机 HTTP/1.1 反代 + 路由 / header 规则 / 流式响应）、`ProxyUpstream`（上游缝 + ephemeral `URLSession` 客户端）、`CommandCodeSessionIdentity`（`CommandCode-Session-Id` 抽取与校验）、`CommandCodeProxyCoordinator` + `CommandCodeProxyAlert`（开关 / 启动对账 / 弹窗）。
-- `Refresh/`：`LiveSources`（并发抓取，失败隔离）、`SnapshotError`（源协议与结果类型）、`Fakes`（SelfCheck 用）。
+- `Refresh/`：`LiveSources`（并发抓取，失败隔离）、`SnapshotError`（源协议与结果类型 + `SessionDirectoryCheck` 会话根目录检查）、`Fakes`（SelfCheck 用）。
 - `Usage/`：`WireLineParser`（事件 → `UsageEvent`）、`WireLogReader`（增量 + 进程内缓存 + 索引提示 + 会话结构 mtime 见证，ADR-0004）、`DailyUsageAggregator`、`Formatting`（K/M/B）、`DailyUsageArchive`（每日用量存档：UserDefaults 单键 + 逐字段 max 合并 + 裁剪 + 变更通知）、`DailyHistoryScanner`（全量扫描流式读全部 `wire.jsonl`）、`UsageHeatmapModel`（网格 / 可见窗口 / 分档 / 文案纯函数）、`UsageHeatmapCoordinator`（全量扫描单飞与合并回主线程）。
 - `SleepGuard/`：`SleepGuard` / `IOPMAssertionAdapter` / `SessionExpiryTimer` / `CountdownTicker` / `CountdownFormatter`。
 - `Cleanup/`：`SessionCleanup` + `SessionCleanup+Workspace.swift` / `SessionCleanup+Attachment.swift`（扫描 + 执行）、`CleanupPresenter`（全部用户可见文案，纯函数、无 AppKit）。

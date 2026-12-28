@@ -4,6 +4,7 @@ import Foundation
 /// 无 AppKit 依赖，`SelfCheck` 直接断言。
 public enum UsageHeatmapModel {
     public static let weekCount = 53
+    public static let rowsPerWeek = 7
 
     public static let emptyHint = "点『全量扫描』补齐历史"
 
@@ -65,6 +66,7 @@ public enum UsageHeatmapModel {
     }
 
     public struct Snapshot: Equatable, Sendable {
+        /// 53 列 × 7 行的网格单元格，**列优先**排列（下标 = `column * rowsPerWeek + row`）。
         public let title: String
         public let hint: String?
         public let totalTokens: Int
@@ -122,15 +124,15 @@ public enum UsageHeatmapModel {
         let currentMonday = calendar.date(byAdding: .day, value: -todayRow, to: todayStart) ?? todayStart
         let windowStart = calendar.date(byAdding: .day, value: -(weekCount - 1) * 7, to: currentMonday) ?? currentMonday
         let todayOffset = (weekCount - 1) * 7 + todayRow
-        let total = weekCount * 7
+        let total = weekCount * rowsPerWeek
         var days: [GridDay] = []
         days.reserveCapacity(total)
         for offset in 0..<total {
             let date = calendar.date(byAdding: .day, value: offset, to: windowStart) ?? windowStart
             days.append(GridDay(
                 key: dayKey(date, calendar: calendar),
-                column: offset / 7,
-                row: offset % 7,
+                column: offset / rowsPerWeek,
+                row: offset % rowsPerWeek,
                 isFuture: offset > todayOffset
             ))
         }
@@ -188,12 +190,12 @@ public enum UsageHeatmapModel {
         return Thresholds(p25: nearestRank(25), p50: nearestRank(50), p75: nearestRank(75))
     }
 
-    /// 0 → 空档；否则按 p25 / p50 / p75 落入 1…4 档。
-    public static func level(value: Int, p25: Int, p50: Int, p75: Int) -> Int {
+    /// 0 → 空档；否则按阈值落入 1…4 档。
+    public static func level(value: Int, thresholds: Thresholds) -> Int {
         guard value > 0 else { return 0 }
-        if value <= p25 { return 1 }
-        if value <= p50 { return 2 }
-        if value <= p75 { return 3 }
+        if value <= thresholds.p25 { return 1 }
+        if value <= thresholds.p50 { return 2 }
+        if value <= thresholds.p75 { return 3 }
         return 4
     }
 
@@ -224,7 +226,7 @@ public enum UsageHeatmapModel {
             } else if let t {
                 level = self.level(
                     value: stats?.realConsumptionTokens ?? 0,
-                    p25: t.p25, p50: t.p50, p75: t.p75
+                    thresholds: t
                 )
             } else {
                 level = 0
