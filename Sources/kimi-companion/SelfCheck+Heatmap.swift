@@ -8,35 +8,35 @@ extension SelfCheck {
         func shanghai(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             support.shanghai(year, month, day, hour, minute)
         }
-        // 钉死到 2026-12-28（周一，Asia/Shanghai 本机时区的自然日）。
+        // 钉死到 2026-12-28（周一；周起始为周日，Asia/Shanghai 本机时区的自然日）。
         let monday = shanghai(2026, 12, 28, 12, 0)
         let grid = UsageHeatmapModel.grid(now: monday)
         check("Heatmap.grid.cellCount", grid.count == 53 * 7)
-        check("Heatmap.grid.first", grid.first?.key == "2025-12-29"
+        check("Heatmap.grid.first", grid.first?.key == "2025-12-28"
             && grid.first?.column == 0 && grid.first?.row == 0 && grid.first?.isFuture == false)
         let todayCell = grid.first { $0.key == "2026-12-28" }
-        check("Heatmap.grid.today", todayCell?.column == 52 && todayCell?.row == 0 && todayCell?.isFuture == false)
+        check("Heatmap.grid.today", todayCell?.column == 52 && todayCell?.row == 1 && todayCell?.isFuture == false)
         let tomorrowCell = grid.first { $0.key == "2026-12-29" }
-        check("Heatmap.grid.tomorrow", tomorrowCell?.column == 52 && tomorrowCell?.row == 1 && tomorrowCell?.isFuture == true)
-        check("Heatmap.grid.visible", grid.filter { !$0.isFuture }.count == 365)
-        check("Heatmap.grid.lastColumnMonday", grid.first { $0.column == 52 && $0.row == 0 }?.key == "2026-12-28")
+        check("Heatmap.grid.tomorrow", tomorrowCell?.column == 52 && tomorrowCell?.row == 2 && tomorrowCell?.isFuture == true)
+        check("Heatmap.grid.visible", grid.filter { !$0.isFuture }.count == 366)
+        check("Heatmap.grid.lastColumnSunday", grid.first { $0.column == 52 && $0.row == 0 }?.key == "2026-12-27")
 
-        // 周三：今日落在第 52 列第 2 行；可见天数 = 364 + 2 + 1。
+        // 周三：周日起始行号 = 3；可见天数 = 364 + 3 + 1。
         let wednesday = shanghai(2026, 12, 30, 10, 0)
         let wedGrid = UsageHeatmapModel.grid(now: wednesday)
         check("Heatmap.grid.wedToday",
               wedGrid.first { $0.key == "2026-12-30" }?.column == 52
-              && wedGrid.first { $0.key == "2026-12-30" }?.row == 2)
+              && wedGrid.first { $0.key == "2026-12-30" }?.row == 3)
         check("Heatmap.grid.wedFutureStartsNextRow",
-              wedGrid.first { $0.key == "2026-12-31" }?.row == 3
+              wedGrid.first { $0.key == "2026-12-31" }?.row == 4
               && wedGrid.first { $0.key == "2026-12-31" }?.isFuture == true)
-        check("Heatmap.grid.wedVisibleCount", wedGrid.filter { !$0.isFuture }.count == 367)
+        check("Heatmap.grid.wedVisibleCount", wedGrid.filter { !$0.isFuture }.count == 368)
 
         check("Heatmap.dayKey", UsageHeatmapModel.dayKey(monday) == "2026-12-28")
         let visible = UsageHeatmapModel.visibleKeys(now: monday)
-        check("Heatmap.visibleKeys.count", visible.count == 365)
+        check("Heatmap.visibleKeys.count", visible.count == 366)
         check("Heatmap.visibleKeys.bounds",
-              visible.first == "2025-12-29" && visible.last == "2026-12-28")
+              visible.first == "2025-12-28" && visible.last == "2026-12-28")
         check("Heatmap.visibleKeys.noFuture", !visible.contains("2026-12-29"))
 
         let labels = UsageHeatmapModel.monthLabels(grid: grid)
@@ -45,7 +45,7 @@ extension SelfCheck {
         check("Heatmap.monthLabels.increasing", labels.map(\.column) == labels.map(\.column).sorted())
         check("Heatmap.monthLabels.uniqueColumns", Set(labels.map(\.column)).count == labels.count)
         let weekday = UsageHeatmapModel.weekdayLabels
-        check("Heatmap.weekdayLabels", weekday.map(\.row) == [0, 2, 4] && weekday.map(\.text) == ["Mon", "Wed", "Fri"])
+        check("Heatmap.weekdayLabels", weekday.map(\.row) == [0, 2, 4] && weekday.map(\.text) == ["Sun", "Tue", "Thu"])
 
         // 强度分档：可见窗口非零日取 p25 / p50 / p75，四档。
         let t = UsageHeatmapModel.thresholds([100, 200, 300, 400])
@@ -69,7 +69,7 @@ extension SelfCheck {
             keys[1]: TokenStats(outputTokens: 200),
             keys[2]: TokenStats(outputTokens: 300),
             keys[3]: TokenStats(outputTokens: 400),
-            "2025-12-28": TokenStats(outputTokens: 9_999),
+            "2025-12-27": TokenStats(outputTokens: 9_999),
             "2026-12-29": TokenStats(outputTokens: 8_888),
         ]
         let snap = UsageHeatmapModel.render(entries: entries, now: monday)
@@ -81,7 +81,7 @@ extension SelfCheck {
               levelsByKey[keys[0]] == 1 && levelsByKey[keys[1]] == 2
               && levelsByKey[keys[2]] == 3 && levelsByKey[keys[3]] == 4)
         check("Heatmap.render.zeroDayEmpty", levelsByKey[keys[4]] == 0)
-        check("Heatmap.render.outOfWindowNotShaded", (levelsByKey["2025-12-28"] ?? 0) == 0)
+        check("Heatmap.render.outOfWindowNotShaded", (levelsByKey["2025-12-27"] ?? 0) == 0)
 
         // 全相等：全部落入第 1 档。
         let equalEntries = [keys[0]: TokenStats(outputTokens: 500), keys[1]: TokenStats(outputTokens: 500)]
@@ -118,6 +118,61 @@ extension SelfCheck {
         check("Heatmap.tooltip.hitRate", tooltip.contains("🎯90%"))
         let emptyTooltip = UsageHeatmapModel.tooltip(dayKey: "2026-12-28", stats: nil)
         check("Heatmap.tooltip.emptyStats", emptyTooltip.contains("共 0 tokens") && emptyTooltip.contains("请求 0"))
+
+        // 悬停命中测试：按网格几何把坐标映射到格子（空格 / 未来格不命中）。
+        let hitCells = snap.cells
+        let step = UsageHeatmapModel.cellStep
+        let col = 10, row = 3
+        let cx: CGFloat = CGFloat(col) * step + UsageHeatmapModel.cellSize / 2
+        let cy: CGFloat = CGFloat(row) * step + UsageHeatmapModel.cellSize / 2
+        let center = CGPoint(x: cx, y: cy)
+        let hit = UsageHeatmapModel.cell(at: center, in: hitCells)
+        check("Heatmap.hitTest.center", hit?.column == col && hit?.row == row && hit?.key == hitCells[col * 7 + row].key)
+        check("Heatmap.hitTest.gap",
+              UsageHeatmapModel.cell(at: CGPoint(x: CGFloat(col) * step + UsageHeatmapModel.cellSize + 1, y: center.y),
+                                     in: hitCells) == nil)
+        check("Heatmap.hitTest.edge",
+              UsageHeatmapModel.cell(at: CGPoint(x: CGFloat(col) * step, y: CGFloat(row) * step),
+                                     in: hitCells)?.key == hit?.key)
+        check("Heatmap.hitTest.beforeGrid", UsageHeatmapModel.cell(at: CGPoint(x: -1, y: 0), in: hitCells) == nil)
+        check("Heatmap.hitTest.outsideRight",
+              UsageHeatmapModel.cell(at: CGPoint(x: UsageHeatmapModel.gridWidth + 1, y: 0), in: hitCells) == nil)
+        if let futureDay = hitCells.first(where: { $0.isFuture }) {
+            let fx: CGFloat = CGFloat(futureDay.column) * step + UsageHeatmapModel.cellSize / 2
+            let fy: CGFloat = CGFloat(futureDay.row) * step + UsageHeatmapModel.cellSize / 2
+            let futureCenter = CGPoint(x: fx, y: fy)
+            check("Heatmap.hitTest.futureNotHovered",
+                  UsageHeatmapModel.cell(at: futureCenter, in: hitCells) == nil)
+        } else {
+            check("Heatmap.hitTest.futureNotHovered", false)
+        }
+
+        // 悬停提示定位：空间够就放格子上方，首行放下方；左右越界向网格内夹紧。
+        let tipSize = CGSize(width: 200, height: 40)
+        let above = UsageHeatmapModel.tooltipOrigin(
+            column: 20, row: 4, tooltipSize: tipSize,
+            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        )
+        let expectedAboveX: CGFloat = 20 * step + UsageHeatmapModel.cellSize / 2 - tipSize.width / 2
+        let expectedAboveY: CGFloat = 4 * step - tipSize.height - UsageHeatmapModel.tooltipGap
+        check("Heatmap.tooltipOrigin.above", above.x == expectedAboveX && above.y == expectedAboveY)
+        let below = UsageHeatmapModel.tooltipOrigin(
+            column: 20, row: 0, tooltipSize: tipSize,
+            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        )
+        check("Heatmap.tooltipOrigin.row0Below",
+              below.y == UsageHeatmapModel.cellSize + UsageHeatmapModel.tooltipGap)
+        let leftClamp = UsageHeatmapModel.tooltipOrigin(
+            column: 0, row: 4, tooltipSize: tipSize,
+            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        )
+        check("Heatmap.tooltipOrigin.clampedLeft", leftClamp.x == 0)
+        let rightClamp = UsageHeatmapModel.tooltipOrigin(
+            column: 52, row: 4, tooltipSize: tipSize,
+            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        )
+        check("Heatmap.tooltipOrigin.clampedRight",
+              rightClamp.x == UsageHeatmapModel.gridWidth - tipSize.width)
 
         // 扫描按钮与失败文案。
         check("Heatmap.scanButton.idle", UsageHeatmapModel.scanButtonLabel(isScanning: false) == "全量扫描")
@@ -186,16 +241,16 @@ extension SelfCheck {
         // 全量扫描合并：多日逐日 max，且裁剪到可见窗口（窗口前一天丢弃）。
         let incoming: [String: TokenStats] = [
             todayKey: TokenStats(inputTokens: 1, outputTokens: 999),
-            "2025-12-28": TokenStats(outputTokens: 500),
+            "2025-12-27": TokenStats(outputTokens: 500),
         ]
         let mergeChanged = archive.merge(incoming, now: monday)
         check("Archive.merge.changed", mergeChanged)
         check("Archive.merge.maxKeepsLarger", archive.entries[todayKey]?.inputTokens == 20
             && archive.entries[todayKey]?.outputTokens == 999)
-        check("Archive.merge.prunesOld", archive.entries["2025-12-28"] == nil)
+        check("Archive.merge.prunesOld", archive.entries["2025-12-27"] == nil)
         let decodedAfterMerge = DailyUsageArchive(defaults: defaults).entries
         check("Archive.merge.persisted", decodedAfterMerge[todayKey]?.outputTokens == 999
-            && decodedAfterMerge["2025-12-28"] == nil)
+            && decodedAfterMerge["2025-12-27"] == nil)
 
         // 裁剪到空档：把时间推到两年后（2026-12-28 滑出可见窗口），移除 defaults 键，不留空 JSON。
         let later = shanghai(2028, 12, 28, 12, 0)
@@ -371,7 +426,7 @@ extension SelfCheck {
         let archive = DailyUsageArchive(defaults: defaults)
         let todayKey = UsageHeatmapModel.dayKey(now)
         let slow = CountingHistoryScanner(
-            result: (["2026-12-26": TokenStats(outputTokens: 42), "2025-12-28": TokenStats(outputTokens: 999)], nil),
+            result: (["2026-12-26": TokenStats(outputTokens: 42), "2025-12-27": TokenStats(outputTokens: 999)], nil),
             delayNanoseconds: 50_000_000
         )
         let coordinator = UsageHeatmapCoordinator(archive: archive, scanner: slow)
@@ -382,7 +437,7 @@ extension SelfCheck {
         check("Coordinator.singleFlight", slow.callCount == 1)
         check("Coordinator.idleAfterScan", !coordinator.isScanning)
         check("Coordinator.mergesDays", archive.entries["2026-12-26"]?.outputTokens == 42)
-        check("Coordinator.prunesOutOfWindow", archive.entries["2025-12-28"] == nil)
+        check("Coordinator.prunesOutOfWindow", archive.entries["2025-12-27"] == nil)
 
         // 扫描进行中 tick 先写入更大的今日值 → 扫描合并后不被旧值盖小。
         let (shrinkDefaults, shrinkSuite) = makeDefaults("shrink")

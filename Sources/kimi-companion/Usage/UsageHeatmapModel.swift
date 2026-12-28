@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 用量热力图纯函数模型：本机时区自然日网格（53 周 × 7 天）、可见窗口、强度分档与文案。
@@ -95,9 +96,9 @@ public enum UsageHeatmapModel {
     }
 
     public static let weekdayLabels: [WeekdayLabel] = [
-        WeekdayLabel(row: 0, text: "Mon"),
-        WeekdayLabel(row: 2, text: "Wed"),
-        WeekdayLabel(row: 4, text: "Fri"),
+        WeekdayLabel(row: 0, text: "Sun"),
+        WeekdayLabel(row: 2, text: "Tue"),
+        WeekdayLabel(row: 4, text: "Thu"),
     ]
 
     /// `yyyy-MM-dd`（本机时区自然日）。
@@ -111,18 +112,18 @@ public enum UsageHeatmapModel {
         dayKey(Date(timeIntervalSince1970: Double(epochMs) / 1000), calendar: calendar)
     }
 
-    /// 公历星期 → 行号：周一 = 0 … 周日 = 6（公历里周日 = 1、周一 = 2）。
+    /// 公历星期 → 行号：周日 = 0 … 周六 = 6（公历里周日 = 1、周一 = 2）。
     private static func rowIndex(weekday: Int) -> Int {
-        (weekday + 5) % 7
+        weekday - 1
     }
 
-    /// 53 周网格（列 0 是最早一周的周一，列 52 是含今日的一周）。
-    /// 窗口起点 = 含今日那周的周一往前推 52 周；晚于今日的格子标 `isFuture`。
+    /// 53 周网格（列 0 是最早一周的周日，列 52 是含今日的一周）。
+    /// 窗口起点 = 含今日那周的周日往前推 52 周；晚于今日的格子标 `isFuture`。
     public static func grid(now: Date, calendar: Calendar = localCalendar) -> [GridDay] {
         let todayStart = calendar.startOfDay(for: now)
         let todayRow = rowIndex(weekday: calendar.component(.weekday, from: todayStart))
-        let currentMonday = calendar.date(byAdding: .day, value: -todayRow, to: todayStart) ?? todayStart
-        let windowStart = calendar.date(byAdding: .day, value: -(weekCount - 1) * 7, to: currentMonday) ?? currentMonday
+        let currentWeekStart = calendar.date(byAdding: .day, value: -todayRow, to: todayStart) ?? todayStart
+        let windowStart = calendar.date(byAdding: .day, value: -(weekCount - 1) * 7, to: currentWeekStart) ?? currentWeekStart
         let todayOffset = (weekCount - 1) * 7 + todayRow
         let total = weekCount * rowsPerWeek
         var days: [GridDay] = []
@@ -148,8 +149,8 @@ public enum UsageHeatmapModel {
         var labels: [MonthLabel] = []
         var lastMonth: Int?
         for column in 0..<weekCount {
-            guard let monday = grid.first(where: { $0.column == column && $0.row == 0 }) else { continue }
-            guard let month = month(fromKey: monday.key) else { continue }
+            guard let weekStart = grid.first(where: { $0.column == column && $0.row == 0 }) else { continue }
+            guard let month = month(fromKey: weekStart.key) else { continue }
             if lastMonth != month {
                 labels.append(MonthLabel(column: column, text: "\(month)月"))
                 lastMonth = month
@@ -249,6 +250,50 @@ public enum UsageHeatmapModel {
             monthLabels: monthLabels(grid: grid),
             weekdayLabels: weekdayLabels
         )
+    }
+
+    // MARK: - 网格几何 / 悬停
+
+    public static let cellSize: CGFloat = 11
+    public static let cellSpacing: CGFloat = 3
+    public static let cellStep: CGFloat = cellSize + cellSpacing
+    public static let tooltipGap: CGFloat = 6
+    public static let gridWidth: CGFloat = CGFloat(weekCount) * cellSize
+        + CGFloat(weekCount - 1) * cellSpacing
+    public static let gridHeight: CGFloat = CGFloat(rowsPerWeek) * cellSize
+        + CGFloat(rowsPerWeek - 1) * cellSpacing
+
+    /// 网格坐标系里的点 → 命中的格子（空格间隙、网格外、未来格都不命中）。
+    public static func cell(at point: CGPoint, in cells: [HeatmapCell]) -> HeatmapCell? {
+        guard point.x >= 0, point.y >= 0, point.x < gridWidth, point.y < gridHeight else { return nil }
+        let column = Int(point.x / cellStep)
+        let row = Int(point.y / cellStep)
+        guard column < weekCount, row < rowsPerWeek else { return nil }
+        let xInStep = point.x - CGFloat(column) * cellStep
+        let yInStep = point.y - CGFloat(row) * cellStep
+        guard xInStep < cellSize, yInStep < cellSize else { return nil }
+        let index = column * rowsPerWeek + row
+        guard index < cells.count else { return nil }
+        let cell = cells[index]
+        guard cell.column == column, cell.row == row, !cell.isFuture else { return nil }
+        return cell
+    }
+
+    /// GitHub 风格悬停提示的左上角：默认在格子上方，首行 / 空间不足时放格子下方；水平夹紧在网格内。
+    public static func tooltipOrigin(
+        column: Int,
+        row: Int,
+        tooltipSize: CGSize,
+        gridWidth: CGFloat = gridWidth,
+        gridHeight: CGFloat = gridHeight
+    ) -> CGPoint {
+        let cellX = CGFloat(column) * cellStep
+        let cellY = CGFloat(row) * cellStep
+        let desiredX = cellX + cellSize / 2 - tooltipSize.width / 2
+        let x = min(max(desiredX, 0), max(gridWidth - tooltipSize.width, 0))
+        let above = cellY - tooltipSize.height - tooltipGap
+        let y = above >= 0 ? above : cellY + cellSize + tooltipGap
+        return CGPoint(x: x, y: min(max(y, 0), max(gridHeight - tooltipSize.height, 0)))
     }
 
     // MARK: - 文案

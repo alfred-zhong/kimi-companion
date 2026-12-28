@@ -16,6 +16,14 @@ enum HeatmapPalette {
         })
     }
 
+    /// 悬停气泡底色：浅色模式深灰 `#323232`，深色模式稍亮 `#3C3C3F`，保持 GitHub 深色气泡观感。
+    static var tooltipBackground: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark ? rgb(60, 60, 63) : rgb(50, 50, 50)
+        })
+    }
+
     private static func rgb(_ r: Int, _ g: Int, _ b: Int) -> NSColor {
         NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1)
     }
@@ -45,6 +53,7 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let archive: DailyUsageArchive
     private let coordinator: UsageHeatmapCoordinator
+    private let hover = HeatmapHoverState()
 
     public init(archive: DailyUsageArchive, coordinator: UsageHeatmapCoordinator) {
         self.archive = archive
@@ -59,7 +68,13 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = UsageHeatmapView(archive: archive, coordinator: coordinator, clock: HeatmapClock())
+        hover.hoveredKey = nil
+        let view = UsageHeatmapView(
+            archive: archive,
+            coordinator: coordinator,
+            clock: HeatmapClock(),
+            hover: hover
+        )
         let host = NSHostingController(rootView: view)
         let w = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultSize),
@@ -126,6 +141,13 @@ private final class HeatmapClock: ObservableObject {
     }
 }
 
+/// 悬停状态：当前指针命中的格子 key（nil = 无悬停 / 落在空格或未来格）。
+/// 用 `ObservableObject` 承载（视图不得用 `@State` 等宏展开属性），坐标由网格的
+/// `onContinuousHover` 即时回传，不经过系统 tooltip 的延迟。
+private final class HeatmapHoverState: ObservableObject {
+    @Published var hoveredKey: String?
+}
+
 /// 热力图窗口内容。
 ///
 /// 刻意不用 `@State` / `@StateObject` / `@Environment` / `@Bindable`：CommandLineTools-only 环境
@@ -135,6 +157,7 @@ private struct UsageHeatmapView: View {
     @ObservedObject var archive: DailyUsageArchive
     @ObservedObject var coordinator: UsageHeatmapCoordinator
     @ObservedObject var clock: HeatmapClock
+    @ObservedObject var hover: HeatmapHoverState
 
     var body: some View {
         let snapshot = UsageHeatmapModel.render(entries: archive.entries, now: clock.now)
@@ -167,7 +190,7 @@ private struct UsageHeatmapView: View {
                 HStack(alignment: .top, spacing: 6) {
                     WeekdayLabelsColumn(labels: snapshot.weekdayLabels)
                         .frame(width: HeatmapMetrics.rowLabelWidth)
-                    HeatmapGrid(cells: snapshot.cells, entries: archive.entries)
+                    HeatmapGrid(cells: snapshot.cells, entries: archive.entries, hover: hover)
                 }
             }
             Spacer(minLength: 0)
@@ -185,12 +208,12 @@ private struct UsageHeatmapView: View {
 }
 
 private enum HeatmapMetrics {
-    static let cellSize: CGFloat = 11
-    static let cellSpacing: CGFloat = 3
-    static let cellStep: CGFloat = cellSize + cellSpacing
+    static let cellSize: CGFloat = UsageHeatmapModel.cellSize
+    static let cellSpacing: CGFloat = UsageHeatmapModel.cellSpacing
+    static let cellStep: CGFloat = UsageHeatmapModel.cellStep
     static let rowLabelWidth: CGFloat = 24
-    static let gridWidth: CGFloat = CGFloat(UsageHeatmapModel.weekCount) * cellSize
-        + CGFloat(UsageHeatmapModel.weekCount - 1) * cellSpacing
+    static let gridWidth: CGFloat = UsageHeatmapModel.gridWidth
+    static let tooltipSize = CGSize(width: 360, height: 56)
 }
 
 private struct MonthLabelsRow: View {
@@ -227,17 +250,49 @@ private struct WeekdayLabelsColumn: View {
 private struct HeatmapGrid: View {
     let cells: [UsageHeatmapModel.HeatmapCell]
     let entries: [String: TokenStats]
+    @ObservedObject var hover: HeatmapHoverState
 
     var body: some View {
-        HStack(alignment: .top, spacing: HeatmapMetrics.cellSpacing) {
-            ForEach(0..<UsageHeatmapModel.weekCount, id: \.self) { column in
-                VStack(spacing: HeatmapMetrics.cellSpacing) {
-                    ForEach(0..<UsageHeatmapModel.rowsPerWeek, id: \.self) { row in
-                        cellView(column: column, row: row)
+        ZStack(alignment: .topLeading) {
+            HStack(alignment: .top, spacing: HeatmapMetrics.cellSpacing) {
+                ForEach(0..<UsageHeatmapModel.weekCount, id: \.self) { column in
+                    VStack(spacing: HeatmapMetrics.cellSpacing) {
+                        ForEach(0..<UsageHeatmapModel.rowsPerWeek, id: \.self) { row in
+                            cellView(column: column, row: row)
+                        }
                     }
                 }
             }
+            if let hovered = hoveredCell {
+                HeatmapTooltipView(
+                    text: UsageHeatmapModel.tooltip(dayKey: hovered.key, stats: entries[hovered.key])
+                )
+                .positionedTooltip(
+                    at: UsageHeatmapModel.tooltipOrigin(
+                        column: hovered.column,
+                        row: hovered.row,
+                        tooltipSize: HeatmapMetrics.tooltipSize
+                    ),
+                    in: HeatmapMetrics.tooltipSize
+                )
+                .allowsHitTesting(false)
+            }
         }
+        .frame(width: HeatmapMetrics.gridWidth, height: UsageHeatmapModel.gridHeight, alignment: .topLeading)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                let key = UsageHeatmapModel.cell(at: location, in: cells)?.key
+                if hover.hoveredKey != key { hover.hoveredKey = key }
+            case .ended:
+                if hover.hoveredKey != nil { hover.hoveredKey = nil }
+            }
+        }
+    }
+
+    private var hoveredCell: UsageHeatmapModel.HeatmapCell? {
+        guard let key = hover.hoveredKey else { return nil }
+        return cells.first { $0.key == key && !$0.isFuture }
     }
 
     @ViewBuilder
@@ -252,12 +307,49 @@ private struct HeatmapGrid: View {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(HeatmapPalette.color(level: cell.level))
                     .frame(width: HeatmapMetrics.cellSize, height: HeatmapMetrics.cellSize)
-                    .help(UsageHeatmapModel.tooltip(dayKey: cell.key, stats: entries[cell.key]))
+                    .overlay {
+                        if hover.hoveredKey == cell.key {
+                            RoundedRectangle(cornerRadius: 2)
+                                .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1)
+                        }
+                    }
             }
         } else {
             Color.clear
                 .frame(width: HeatmapMetrics.cellSize, height: HeatmapMetrics.cellSize)
         }
+    }
+}
+
+/// GitHub 风格的悬停气泡：深色圆角矩形 + 白色两行文字，随指针即时出现。
+private struct HeatmapTooltipView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.leading)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(width: HeatmapMetrics.tooltipSize.width - 20, alignment: .leading)
+            .padding(.horizontal, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(HeatmapPalette.tooltipBackground)
+                    .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+            )
+            .frame(width: HeatmapMetrics.tooltipSize.width, height: HeatmapMetrics.tooltipSize.height)
+    }
+}
+
+private extension View {
+    /// 以左上角为原点定位一块固定尺寸的视图。
+    func positionedTooltip(at origin: CGPoint, in size: CGSize) -> some View {
+        self.frame(width: size.width, height: size.height, alignment: .leading)
+            .offset(x: origin.x, y: origin.y)
     }
 }
 
