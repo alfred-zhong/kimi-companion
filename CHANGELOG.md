@@ -4,6 +4,7 @@
 
 ### 新增特性
 
+- 新增用量热力图：菜单用量块末尾打开独立窗口，以 53 周 × 7 天方格展示过去一年每日 token 总量；每个刷新周期的今日用量与手动「全量扫描」读全部历史日志的结果都按日逐字段取较大值合并进本机每日用量存档（UserDefaults 单键，保留一年可见窗口），清理 session 后已归档日期不缩水；不做启动 / 跨零点自动扫描（决策见 `docs/adr/0022-usage-heatmap-history-archive.md`）。
 - 偏好设置新增「CommandCode 本地代理」：在本机 `127.0.0.1:48620` 运行反向代理，为发往 CommandCode 的请求按对话补上 `CommandCode-Session-Id`（取 kimi-code 请求体里的对话标识；已有头保留，取不到或不合法则原样透传），并托管 `config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启时记录原上游并提示保持 kimi-companion 运行，关闭时还原配置；启动对账失败会还原 / 不留指向本机的地址并弹窗说明；CommandCode 配额抓取继续直连记录的原上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
 - 偏好设置新增每个 Provider 的启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查，下拉菜单 section 与「菜单栏显示」条目一并消失；全部关闭时菜单栏显示 `—`。停用只影响余额侧，今日用量仍是全部会话的合并口径。关掉当前展示的 Provider 会自动改选第一个仍启用的；「自动」解析到停用项时显示 `⚠︎停用`，不换源（决策见 `docs/adr/0020-provider-enablement.md`）。
 - 新增第四个 Provider `CommandCode`（Command Code 订阅套餐）：与 `OpenCode Go` 同形，5 小时 / 每周 / 每月三窗口的已用百分比进度条，状态栏形如 `0%`；只展示百分比、不展示美元金额。数据取自 `/alpha/billing/credits`（硬依赖）、`/alpha/billing/subscriptions` 与 `/alpha/usage/summary`，三个请求并发。三处刻意的处理（决策见 `docs/adr/0019-command-code-alpha-quota.md`）：窗口上限**随所用模型浮动**，一律用响应里的 `cap` 算百分比而非硬编码；月度窗口服务端不下发，额度由「剩余 + 本账期已花」推导；全局 `limited` 不是限流信号，只认每个窗口自己的 `exceeded`。后两个端点失败时各自降级——月度窗退化成 `月度 · 用量统计不可用` 说明行，或保留进度条但没有重置倒计时，5 小时 / 每周窗口不受影响。菜单栏同时显示该 Provider 的品牌 logo：官方 favicon 是不透明圆角方块，直接当 template image 会糊成实心块，故新增 `Tools/make-provider-logo.swift` 从官方图标里提取白色线条、丢底色后生成 `provider_commandcode@2x/@3x.png`。

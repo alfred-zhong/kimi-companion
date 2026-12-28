@@ -28,6 +28,10 @@
 - 速度 = `Σoutput ÷ ΣdecodeMs`（pooled）；首字 = 这 10 个 `llmFirstTokenLatencyMs` 的算术平均。菜单行 `近N次 · <speed> tok/s · 首字 <x.x>s`；`N = 0` 时整行隐藏。
 - 今日 token / 请求口径不变：`usage.record` 与 `step.begin` 无条件求和，不按 provider / model 区分。
 
+## Amendments
+
+- [0022](0022-usage-heatmap-history-archive.md)：今日用量仍只看今日，但新增独立的**历史每日用量**与**每日用量存档**（UserDefaults 单键，tick 的今日用量与手动「全量扫描」按日逐字段取 max 合并，不做启动 / 跨零点自动扫描）；`WireLogReader` 的保留窗口不变。
+
 ## Consequences
 
 - 跨零点后用量与性能都从零开始，前一天的数据不再保留——这是「只看今日」的直接代价。

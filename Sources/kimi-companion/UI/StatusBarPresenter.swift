@@ -93,6 +93,8 @@ public enum StatusBarPresenter {
             case showSettings
             /// 「清理 session 文件…」：扫描 → 预览 → 确认后删除。
             case cleanupSessions
+            /// 「用量热力图…」：打开历史每日用量热力图窗口。
+            case showUsageHeatmap
             /// 「菜单栏显示 ▸」里选中某个 provider。
             case selectProvider
             /// 「菜单栏显示 ▸」里选中「自动」（跟随 `default_model`，ADR-0013）。
@@ -328,6 +330,7 @@ public enum StatusBarPresenter {
     /// ──────
     /// 今日 · 请求 … · ↑… · ↓… · ⚡… · 🎯…%
     /// 近10次 · … tok/s · 首字 …s
+    /// 用量热力图…
     /// ──────
     /// 菜单栏显示 ▸ (自动 / DeepSeek / OpenCode Go / Kimi，选中打 ✓，顺序固定)
     /// ──────
@@ -437,17 +440,18 @@ public enum StatusBarPresenter {
     /// 合并用量块：今日 token / 请求 + 最近 10 次性能，不区分 provider / model。
     /// 性能行只在有可用样本时出现；快照缺失时退化为错误行。
     private static func usageItems(_ inputs: Inputs) -> [MenuItemSpec] {
+        var items: [MenuItemSpec] = []
         if let daily = inputs.daily {
-            var items = [MenuItemSpec(title: dailyLine(prefix: "今日", stats: daily.today), enabled: false)]
+            items.append(MenuItemSpec(title: dailyLine(prefix: "今日", stats: daily.today), enabled: false))
             if let performance = performanceLine(daily.recentPerformance) {
                 items.append(MenuItemSpec(title: performance, enabled: false))
             }
-            return items
+        } else if let err = inputs.lastDailyError {
+            items.append(MenuItemSpec(title: "用量: \(err)", enabled: false))
         }
-        if let err = inputs.lastDailyError {
-            return [MenuItemSpec(title: "用量: \(err)", enabled: false)]
-        }
-        return []
+        // 合并用量块末尾的入口；即使暂无今日快照也保持可达。
+        items.append(MenuItemSpec(title: "用量热力图…", action: .showUsageHeatmap))
+        return items
     }
 
     /// `近10次 · 107 tok/s · 首字 4.4s`；不足 10 次写实际数，速度 / 首字缺失时只留可用的那段。

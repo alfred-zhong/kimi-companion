@@ -54,6 +54,11 @@ public enum SelfCheck {
         section44(support)
         section45(support)
         section46(support)
+        section47(support)
+        section48(support)
+        section49(support)
+        section50(support)
+        section51(support)
         return finish(support.failures)
     }
 

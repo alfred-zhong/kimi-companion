@@ -18,6 +18,7 @@ public enum KimiCompanion {
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBar: StatusBarController?
     private var settingsController: SettingsWindowController?
+    private var heatmapController: UsageHeatmapWindowController?
     private let state = AppState()
     private var refreshController: RefreshController?
     private var sleepGuard: SleepGuard?
@@ -62,8 +63,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             state.setAutoEnabled(settings.autoEnabled)
         }
 
+        let sessionsRoot = kimiCodeHome.appendingPathComponent("sessions", isDirectory: true).path
         let reader = WireLogReader(
-            sessionsRoot: kimiCodeHome.appendingPathComponent("sessions", isDirectory: true).path,
+            sessionsRoot: sessionsRoot,
             sessionIndexPath: kimiCodeHome.appendingPathComponent("session_index.jsonl").path
         )
         let balanceSource = LiveBalanceSource(
@@ -73,6 +75,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         let dailySource = LiveDailyUsageSource(reader: reader)
+        let archive = DailyUsageArchive()
+        let historyScanner = DailyHistoryScanner(sessionsRoot: sessionsRoot)
+        let heatmapCoordinator = UsageHeatmapCoordinator(archive: archive, scanner: historyScanner)
         let controller = RefreshController(
             balanceSource: balanceSource,
             dailySource: dailySource,
@@ -84,6 +89,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onSelectionChanged = { [weak settings] pid in
             settings?.selectedProvider = pid
         }
+        // 每个 tick 的今日用量并入每日用量存档（逐字段取 max，清理后不缩水）。
+        controller.onDailyCaptured = { snap in
+            archive.recordToday(snap.today, now: snap.capturedAt)
+        }
+        let heatmapCtrl = UsageHeatmapWindowController(archive: archive, coordinator: heatmapCoordinator)
+        self.heatmapController = heatmapCtrl
 
         let guard_ = SleepGuard(state: state)
         self.sleepGuard = guard_
@@ -128,6 +139,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             onSelectAuto: { [weak settings, weak controller] in
                 settings?.autoEnabled = true
                 controller?.enableAuto()
+            },
+            onShowUsageHeatmap: { [weak heatmapCtrl] in
+                heatmapCtrl?.show()
             },
             cleanup: SessionCleanup(kimiCodeHome: kimiCodeHome),
             // 清理策略每次点击时现取（偏好面板随时可改）。

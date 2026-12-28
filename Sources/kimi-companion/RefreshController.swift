@@ -122,6 +122,9 @@ public final class RefreshController: @unchecked Sendable {
     /// 选择被服务端/偏好开关改动时的持久化回调（菜单显式选择走同一路径）。
     /// 只在主线程被调用；默认 no-op，测试不必接。
     public var onSelectionChanged: ((ProviderID) -> Void)?
+    /// 每个 tick 拿到今日用量快照后的回调（全量扫描之外的第二条写档来源）。
+    /// 只在主线程被调用；快照缺失 / 本轮报错时不触发。
+    public var onDailyCaptured: ((DailyUsageSnapshot) -> Void)?
 
     public init(
         balanceSource: BalanceSource,
@@ -232,6 +235,9 @@ public final class RefreshController: @unchecked Sendable {
             self.state.setDailyError(err.menuText)
         } else {
             self.state.setDailyError(nil)
+        }
+        if let snap {
+            onDailyCaptured?(snap)
         }
     }
 }

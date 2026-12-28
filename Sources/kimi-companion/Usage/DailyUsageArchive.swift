@@ -1,0 +1,78 @@
+import Combine
+import Foundation
+
+/// **每日用量存档**：本机偏好存储（UserDefaults 单键）里的「`yyyy-MM-dd` → 完整 TokenStats」。
+///
+/// 任何写入（tick 的今日用量 / 全量扫描结果）都按日**逐字段取较大值**合并，再裁剪到
+/// **可见窗口**（更早的日期裁掉；空档移除键，不留空 JSON）。只增不减保证 session 被清理后
+/// 已归档的日期不缩水。载荷损坏 / 无法解码时回退为空档，下一次写入重新填回。
+///
+/// 线程约定：所有读写都在主线程（tick 的 `MainActor.run` 与扫描完成回调）。
+public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
+    public static let defaultsKey = "dailyUsageHistory"
+
+    /// 当前存档内容。只在内容真正变化时赋值（触发 `@Published` 通知）。
+    @Published public private(set) var entries: [String: TokenStats]
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.entries = Self.load(from: defaults)
+    }
+
+    private static func load(from defaults: UserDefaults) -> [String: TokenStats] {
+        guard let text = defaults.string(forKey: defaultsKey),
+              let data = text.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: TokenStats].self, from: data)
+        else { return [:] }
+        return decoded.filter { !$0.value.isEmpty }
+    }
+
+    /// 逐字段取较大值（输入、输出、缓存创建、缓存读取、请求次数各自 max）。
+    public static func maxMerge(_ lhs: TokenStats, _ rhs: TokenStats) -> TokenStats {
+        TokenStats(
+            inputTokens: max(lhs.inputTokens, rhs.inputTokens),
+            outputTokens: max(lhs.outputTokens, rhs.outputTokens),
+            cacheCreationTokens: max(lhs.cacheCreationTokens, rhs.cacheCreationTokens),
+            cacheReadTokens: max(lhs.cacheReadTokens, rhs.cacheReadTokens),
+            requestCount: max(lhs.requestCount, rhs.requestCount)
+        )
+    }
+
+    /// 把一个 tick 的今日用量并入存档（按统一 max 规则 + 裁剪）。
+    @discardableResult
+    public func recordToday(_ stats: TokenStats, now: Date) -> Bool {
+        merge([UsageHeatmapModel.dayKey(now): stats], now: now)
+    }
+
+    /// 合并一批「日期 → 用量」（全量扫描结果 / 单日今日值），裁剪到可见窗口。
+    /// 返回是否发生内容变化；内容未变时不写盘、不发布通知。
+    @discardableResult
+    public func merge(_ incoming: [String: TokenStats], now: Date) -> Bool {
+        let visible = Set(UsageHeatmapModel.visibleKeys(now: now))
+        var merged: [String: TokenStats] = [:]
+        for (key, stats) in entries where visible.contains(key) && !stats.isEmpty {
+            merged[key] = stats
+        }
+        for (key, stats) in incoming where visible.contains(key) && !stats.isEmpty {
+            merged[key] = Self.maxMerge(merged[key] ?? TokenStats(), stats)
+        }
+        guard merged != entries else { return false }
+        entries = merged
+        persist(merged)
+        return true
+    }
+
+    private func persist(_ entries: [String: TokenStats]) {
+        if entries.isEmpty {
+            defaults.removeObject(forKey: Self.defaultsKey)
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(entries),
+              let text = String(data: data, encoding: .utf8) else { return }
+        defaults.set(text, forKey: Self.defaultsKey)
+    }
+}

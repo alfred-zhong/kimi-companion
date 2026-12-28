@@ -331,7 +331,7 @@ public struct ProviderBalanceState: Equatable, Sendable {
 /// 一段时间窗口的用量聚合：token 计数 + 模型请求次数。
 ///
 /// 两项同源（同一份 wire 事件流、同一套窗口边界），因此放在一起求和，不另开并行数组。
-public struct TokenStats: Equatable, Sendable {
+public struct TokenStats: Equatable, Sendable, Codable {
     public var inputTokens: Int
     public var outputTokens: Int
     public var cacheCreationTokens: Int
