@@ -48,8 +48,8 @@ enum HeatmapPalette {
 /// 用量热力图窗口控制器：独立 `NSWindow`（可关闭、可移动、非模态、关闭即释放）。
 /// 沿用偏好设置窗口的模式（`NSHostingController` + `NSWindow`，`windowWillClose` 置 nil）。
 public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
-    static let defaultSize = NSSize(width: 840, height: 400)
-    static let minimumSize = NSSize(width: 820, height: 380)
+    static let defaultSize = NSSize(width: 840, height: 320)
+    static let minimumSize = NSSize(width: 820, height: 320)
     private var window: NSWindow?
     private let archive: DailyUsageArchive
     private let coordinator: UsageHeatmapCoordinator
@@ -221,6 +221,7 @@ private struct UsageHeatmapView: View {
                     Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
                     MonthBarChart(bars: snapshot.monthBars, hover: hover)
                 }
+                .padding(.top, 16)
             }
             Spacer(minLength: 0)
         }
