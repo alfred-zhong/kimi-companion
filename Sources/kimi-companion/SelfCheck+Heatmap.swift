@@ -174,6 +174,125 @@ extension SelfCheck {
         check("Heatmap.tooltipOrigin.clampedRight",
               rightClamp.x == UsageHeatmapModel.gridWidth - tipSize.width)
 
+        // 月份柱状图：按月份标签分带、按自然月汇总可见日（首尾月跨列仍归自然月）、当月份标记。
+        let monthEntries: [String: TokenStats] = [
+            "2025-12-28": TokenStats(outputTokens: 100), // 2025-12（窗口首月只含 12-28…12-31）
+            "2026-01-01": TokenStats(outputTokens: 50),  // 落在 col0 的那周，但自然月归 2026-01
+            "2026-12-27": TokenStats(outputTokens: 100),
+            "2026-12-28": TokenStats(inputTokens: 300),
+            "2025-12-27": TokenStats(outputTokens: 9_999), // 窗口外，不参与
+        ]
+        let monthSnap = UsageHeatmapModel.render(entries: monthEntries, now: monday)
+        check("Heatmap.monthBars.count", monthSnap.monthBars.count == 13)
+        if let firstBar = monthSnap.monthBars.first {
+            check("Heatmap.monthBars.first",
+                  firstBar.monthKey == "2025-12" && firstBar.startColumn == 0 && firstBar.endColumn == 0
+                  && firstBar.stats.realConsumptionTokens == 100 && !firstBar.isCurrentMonth)
+        } else {
+            check("Heatmap.monthBars.first", false)
+        }
+        if let janBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-01" }) {
+            check("Heatmap.monthBars.januaryNaturalMonth",
+                  janBar.stats.realConsumptionTokens == 50 && janBar.startColumn == 1 && !janBar.isCurrentMonth)
+        } else {
+            check("Heatmap.monthBars.januaryNaturalMonth", false)
+        }
+        if let currentBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-12" }) {
+            check("Heatmap.monthBars.current",
+                  currentBar.isCurrentMonth && currentBar.startColumn == 49 && currentBar.endColumn == 52
+                  && currentBar.stats.realConsumptionTokens == 400)
+        } else {
+            check("Heatmap.monthBars.current", false)
+        }
+        if let marBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-03" }) {
+            check("Heatmap.monthBars.emptyMonth", marBar.stats == TokenStats())
+        } else {
+            check("Heatmap.monthBars.emptyMonth", false)
+        }
+        check("Heatmap.monthBars.totalMatches", monthSnap.monthBars.reduce(0) { $0 + $1.stats.realConsumptionTokens } == 550)
+
+        // 月份气泡：两行，首行 yyyy-MM + 合计，次行与单日同口径的明细。
+        let monthTooltip = UsageHeatmapModel.monthTooltip(
+            monthKey: "2026-12",
+            stats: TokenStats(inputTokens: 10, outputTokens: 5, cacheReadTokens: 90, requestCount: 2)
+        )
+        check("Heatmap.monthTooltip.exact",
+              monthTooltip == "2026-12 · 共 105 tokens\n请求 2 · ↑10 · ↓5 · ⚡90 · 🎯90%")
+
+        // 柱宽 / 柱高：列带 60% 夹在 10…28，线性高度、0 或最大值为 0 时为 0。
+        check("Heatmap.monthBarWidth.bounds",
+              UsageHeatmapModel.monthBarWidth(bandWidth: 11) == 10
+              && UsageHeatmapModel.monthBarWidth(bandWidth: 30) == 18
+              && UsageHeatmapModel.monthBarWidth(bandWidth: 53) == 28)
+        check("Heatmap.monthBarHeight.linear",
+              UsageHeatmapModel.monthBarHeight(value: 200, maxValue: 400, chartHeight: 96) == 48
+              && UsageHeatmapModel.monthBarHeight(value: 400, maxValue: 400, chartHeight: 96) == 96
+              && UsageHeatmapModel.monthBarHeight(value: 0, maxValue: 400, chartHeight: 96) == 0
+              && UsageHeatmapModel.monthBarHeight(value: 100, maxValue: 0, chartHeight: 96) == 0)
+
+        // 月份悬停命中：整条月列带 × 柱状图全高；0 合计月 / 图外 / 超出高度不命中。
+        let chartH: CGFloat = 96
+        let decX: CGFloat = (CGFloat(49) * step + UsageHeatmapModel.gridWidth) / 2
+        check("Heatmap.monthBar.at.currentHit",
+              UsageHeatmapModel.monthBar(at: CGPoint(x: decX, y: 0), in: monthSnap.monthBars, chartHeight: chartH)?.monthKey == "2026-12"
+              && UsageHeatmapModel.monthBar(at: CGPoint(x: decX, y: chartH), in: monthSnap.monthBars, chartHeight: chartH)?.monthKey == "2026-12")
+        if let marBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-03" }) {
+            let marX: CGFloat = (CGFloat(marBar.startColumn) * step + CGFloat(marBar.endColumn) * step + UsageHeatmapModel.cellSize) / 2
+            check("Heatmap.monthBar.at.zeroMonthMiss",
+                  UsageHeatmapModel.monthBar(at: CGPoint(x: marX, y: 20), in: monthSnap.monthBars, chartHeight: chartH) == nil)
+        } else {
+            check("Heatmap.monthBar.at.zeroMonthMiss", false)
+        }
+        check("Heatmap.monthBar.at.outside",
+              UsageHeatmapModel.monthBar(at: CGPoint(x: -1, y: 20), in: monthSnap.monthBars, chartHeight: chartH) == nil
+              && UsageHeatmapModel.monthBar(at: CGPoint(x: decX, y: -1), in: monthSnap.monthBars, chartHeight: chartH) == nil
+              && UsageHeatmapModel.monthBar(at: CGPoint(x: decX, y: chartH + 1), in: monthSnap.monthBars, chartHeight: chartH) == nil
+              && UsageHeatmapModel.monthBar(at: CGPoint(x: UsageHeatmapModel.gridWidth + 1, y: 20), in: monthSnap.monthBars, chartHeight: chartH) == nil)
+
+        // 月份气泡定位：柱顶上方，水平夹紧在网格宽度内；上方空间不足放柱顶下方。
+        let monthTipSize = CGSize(width: 200, height: 40)
+        let midBar = UsageHeatmapModel.MonthBar(
+            monthKey: "2026-06", startColumn: 10, endColumn: 12,
+            stats: TokenStats(outputTokens: 200), isCurrentMonth: false
+        )
+        let midOrigin = UsageHeatmapModel.monthTooltipOrigin(
+            bar: midBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
+        )
+        let midCenter: CGFloat = (CGFloat(10) * step + CGFloat(12) * step + UsageHeatmapModel.cellSize) / 2
+        check("Heatmap.monthTooltipOrigin.above",
+              midOrigin.x == midCenter - monthTipSize.width / 2
+              && midOrigin.y == 48 - monthTipSize.height - UsageHeatmapModel.tooltipGap)
+        let topBar = UsageHeatmapModel.MonthBar(
+            monthKey: "2026-06", startColumn: 10, endColumn: 12,
+            stats: TokenStats(outputTokens: 400), isCurrentMonth: false
+        )
+        let topOrigin = UsageHeatmapModel.monthTooltipOrigin(
+            bar: topBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
+        )
+        check("Heatmap.monthTooltipOrigin.noRoomBelow",
+              topOrigin.y == UsageHeatmapModel.tooltipGap)
+        let leftBar = UsageHeatmapModel.MonthBar(
+            monthKey: "2026-06", startColumn: 0, endColumn: 2,
+            stats: TokenStats(outputTokens: 200), isCurrentMonth: false
+        )
+        check("Heatmap.monthTooltipOrigin.clampedLeft",
+              UsageHeatmapModel.monthTooltipOrigin(
+                  bar: leftBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
+              ).x == 0)
+        check("Heatmap.monthTooltipOrigin.clampedRight",
+              UsageHeatmapModel.monthTooltipOrigin(
+                  bar: midBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH,
+                  gridWidth: 220
+              ).x == 20)
+        if let decBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-12" }) {
+            check("Heatmap.monthTooltipOrigin.clampedRightOnGrid",
+                  UsageHeatmapModel.monthTooltipOrigin(
+                      bar: decBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
+                  ).x == UsageHeatmapModel.gridWidth - monthTipSize.width)
+        } else {
+            check("Heatmap.monthTooltipOrigin.clampedRightOnGrid", false)
+        }
+
         // 扫描按钮与失败文案。
         check("Heatmap.scanButton.idle", UsageHeatmapModel.scanButtonLabel(isScanning: false) == "全量扫描")
         check("Heatmap.scanButton.busy", UsageHeatmapModel.scanButtonLabel(isScanning: true) == "扫描中…")

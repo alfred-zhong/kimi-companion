@@ -48,8 +48,8 @@ enum HeatmapPalette {
 /// 用量热力图窗口控制器：独立 `NSWindow`（可关闭、可移动、非模态、关闭即释放）。
 /// 沿用偏好设置窗口的模式（`NSHostingController` + `NSWindow`，`windowWillClose` 置 nil）。
 public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
-    static let defaultSize = NSSize(width: 840, height: 300)
-    static let minimumSize = NSSize(width: 820, height: 280)
+    static let defaultSize = NSSize(width: 840, height: 400)
+    static let minimumSize = NSSize(width: 820, height: 380)
     private var window: NSWindow?
     private let archive: DailyUsageArchive
     private let coordinator: UsageHeatmapCoordinator
@@ -141,11 +141,28 @@ private final class HeatmapClock: ObservableObject {
     }
 }
 
-/// 悬停状态：当前指针命中的格子 key（nil = 无悬停 / 落在空格或未来格）。
-/// 用 `ObservableObject` 承载（视图不得用 `@State` 等宏展开属性），坐标由网格的
+/// 悬停状态：当前指针命中的格子 key 或月份 key（nil = 无悬停 / 落在空格或未来格）。
+/// 网格与柱状图共用这一份状态、同时只出一个气泡（进入一边即清掉另一边）。
+/// 用 `ObservableObject` 承载（视图不得用 `@State` 等宏展开属性），坐标由
 /// `onContinuousHover` 即时回传，不经过系统 tooltip 的延迟。
 private final class HeatmapHoverState: ObservableObject {
     @Published var hoveredKey: String?
+    @Published var hoveredMonthKey: String?
+
+    func hoverDay(_ key: String?) {
+        if hoveredKey != key { hoveredKey = key }
+        if key != nil, hoveredMonthKey != nil { hoveredMonthKey = nil }
+    }
+
+    func hoverMonth(_ monthKey: String?) {
+        if hoveredMonthKey != monthKey { hoveredMonthKey = monthKey }
+        if monthKey != nil, hoveredKey != nil { hoveredKey = nil }
+    }
+
+    func clear() {
+        if hoveredKey != nil { hoveredKey = nil }
+        if hoveredMonthKey != nil { hoveredMonthKey = nil }
+    }
 }
 
 /// 热力图窗口内容。
@@ -192,9 +209,20 @@ private struct UsageHeatmapView: View {
                         .frame(width: HeatmapMetrics.rowLabelWidth)
                     HeatmapGrid(cells: snapshot.cells, entries: archive.entries, hover: hover)
                 }
+                HStack(spacing: 6) {
+                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        HeatmapLegend()
+                    }
+                    .frame(width: HeatmapMetrics.gridWidth)
+                }
+                HStack(alignment: .top, spacing: 6) {
+                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
+                    MonthBarChart(bars: snapshot.monthBars, hover: hover)
+                }
             }
             Spacer(minLength: 0)
-            HeatmapLegend()
         }
         .padding(20)
         .frame(
@@ -214,6 +242,7 @@ private enum HeatmapMetrics {
     static let rowLabelWidth: CGFloat = 24
     static let gridWidth: CGFloat = UsageHeatmapModel.gridWidth
     static let tooltipSize = CGSize(width: 360, height: 56)
+    static let chartHeight: CGFloat = 96
 }
 
 private struct MonthLabelsRow: View {
@@ -283,9 +312,9 @@ private struct HeatmapGrid: View {
             switch phase {
             case .active(let location):
                 let key = UsageHeatmapModel.cell(at: location, in: cells)?.key
-                if hover.hoveredKey != key { hover.hoveredKey = key }
+                hover.hoverDay(key)
             case .ended:
-                if hover.hoveredKey != nil { hover.hoveredKey = nil }
+                hover.clear()
             }
         }
     }
@@ -317,6 +346,82 @@ private struct HeatmapGrid: View {
         } else {
             Color.clear
                 .frame(width: HeatmapMetrics.cellSize, height: HeatmapMetrics.cellSize)
+        }
+    }
+}
+
+/// 按月柱状图：与上方网格同宽同起点，每根柱按月份标签分带，高度为该自然月合计 token 的线性刻度。
+/// 整条月列带为悬停命中区，命中时柱体描边并显示月份明细气泡；合计为 0 的月不画柱、不命中。
+private struct MonthBarChart: View {
+    let bars: [UsageHeatmapModel.MonthBar]
+    @ObservedObject var hover: HeatmapHoverState
+
+    private var maxValue: Int {
+        bars.map(\.stats.realConsumptionTokens).max() ?? 0
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(width: HeatmapMetrics.gridWidth, height: 1)
+                .offset(y: HeatmapMetrics.chartHeight - 1)
+            ForEach(Array(bars.enumerated()), id: \.offset) { _, bar in
+                barView(bar)
+            }
+            if let hovered = bars.first(where: { $0.monthKey == hover.hoveredMonthKey }) {
+                HeatmapTooltipView(
+                    text: UsageHeatmapModel.monthTooltip(monthKey: hovered.monthKey, stats: hovered.stats)
+                )
+                .positionedTooltip(
+                    at: UsageHeatmapModel.monthTooltipOrigin(
+                        bar: hovered,
+                        maxValue: maxValue,
+                        tooltipSize: HeatmapMetrics.tooltipSize,
+                        chartHeight: HeatmapMetrics.chartHeight
+                    ),
+                    in: HeatmapMetrics.tooltipSize
+                )
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(width: HeatmapMetrics.gridWidth, height: HeatmapMetrics.chartHeight, alignment: .topLeading)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                let monthKey = UsageHeatmapModel.monthBar(
+                    at: location,
+                    in: bars,
+                    chartHeight: HeatmapMetrics.chartHeight
+                )?.monthKey
+                hover.hoverMonth(monthKey)
+            case .ended:
+                hover.clear()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func barView(_ bar: UsageHeatmapModel.MonthBar) -> some View {
+        let range = UsageHeatmapModel.monthBandRange(bar)
+        let bandWidth = range.end - range.start
+        let width = UsageHeatmapModel.monthBarWidth(bandWidth: bandWidth)
+        let height = UsageHeatmapModel.monthBarHeight(
+            value: bar.stats.realConsumptionTokens,
+            maxValue: maxValue,
+            chartHeight: HeatmapMetrics.chartHeight
+        )
+        if height > 0 {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(HeatmapPalette.color(level: 4).opacity(bar.isCurrentMonth ? 0.5 : 1))
+                .frame(width: width, height: height)
+                .overlay {
+                    if hover.hoveredMonthKey == bar.monthKey {
+                        RoundedRectangle(cornerRadius: 2)
+                            .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1)
+                    }
+                }
+                .offset(x: range.start + (bandWidth - width) / 2, y: HeatmapMetrics.chartHeight - height)
         }
     }
 }
@@ -356,7 +461,6 @@ private extension View {
 private struct HeatmapLegend: View {
     var body: some View {
         HStack(spacing: 4) {
-            Spacer()
             Text("Less")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)

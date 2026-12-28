@@ -40,6 +40,29 @@ public enum UsageHeatmapModel {
         }
     }
 
+    /// 月份柱状图的一根柱：按自然月汇总可见窗口内该月的每日用量，水平区间按月份标签分带。
+    public struct MonthBar: Equatable, Sendable {
+        public let monthKey: String
+        public let startColumn: Int
+        public let endColumn: Int
+        public let stats: TokenStats
+        public let isCurrentMonth: Bool
+
+        public init(
+            monthKey: String,
+            startColumn: Int,
+            endColumn: Int,
+            stats: TokenStats,
+            isCurrentMonth: Bool
+        ) {
+            self.monthKey = monthKey
+            self.startColumn = startColumn
+            self.endColumn = endColumn
+            self.stats = stats
+            self.isCurrentMonth = isCurrentMonth
+        }
+    }
+
     public struct WeekdayLabel: Equatable, Sendable {
         public let row: Int
         public let text: String
@@ -75,6 +98,7 @@ public enum UsageHeatmapModel {
         public let visibleKeys: [String]
         public let monthLabels: [MonthLabel]
         public let weekdayLabels: [WeekdayLabel]
+        public let monthBars: [MonthBar]
 
         public init(
             title: String,
@@ -83,7 +107,8 @@ public enum UsageHeatmapModel {
             cells: [HeatmapCell],
             visibleKeys: [String],
             monthLabels: [MonthLabel],
-            weekdayLabels: [WeekdayLabel]
+            weekdayLabels: [WeekdayLabel],
+            monthBars: [MonthBar]
         ) {
             self.title = title
             self.hint = hint
@@ -92,6 +117,7 @@ public enum UsageHeatmapModel {
             self.visibleKeys = visibleKeys
             self.monthLabels = monthLabels
             self.weekdayLabels = weekdayLabels
+            self.monthBars = monthBars
         }
     }
 
@@ -200,6 +226,103 @@ public enum UsageHeatmapModel {
         return 4
     }
 
+    // MARK: - 月份柱状图
+
+    /// 按月份标签把可见日分带，每带按**自然月**汇总可见窗口内的每日用量。
+    /// 首月 / 末月只含落在可见窗口内的那些天；两月份标签同月名（跨年）靠 `monthKey` 区分。
+    public static func monthBars(
+        entries: [String: TokenStats],
+        grid: [GridDay],
+        visibleKeys: [String],
+        labels: [MonthLabel],
+        now: Date,
+        calendar: Calendar = localCalendar
+    ) -> [MonthBar] {
+        guard !labels.isEmpty else { return [] }
+        let visibleSet = Set(visibleKeys)
+        let currentMonth = dayKey(now, calendar: calendar).prefix(7)
+        return labels.enumerated().map { index, label in
+            let endColumn = index + 1 < labels.count ? labels[index + 1].column - 1 : weekCount - 1
+            // 标签自然月 = 该标签列周日的日期键前 7 位；汇总按自然月取可见窗口内同月全部日期，
+            // 不局限在列带内（跨月初 / 月末的那一周可能同时落进两个标签的列带）。
+            let weekStart = grid.first { $0.column == label.column && $0.row == 0 }?.key ?? ""
+            let monthKey = String(weekStart.prefix(7))
+            var stats = TokenStats()
+            for key in visibleSet where key.hasPrefix(monthKey) {
+                if let s = entries[key] { stats += s }
+            }
+            return MonthBar(
+                monthKey: monthKey,
+                startColumn: label.column,
+                endColumn: endColumn,
+                stats: stats,
+                isCurrentMonth: monthKey == String(currentMonth)
+            )
+        }
+    }
+
+    /// 月份悬停气泡：两行，首行 `yyyy-MM · 共 X tokens`，次行请求次数 / ↑输入 / ↓输出 / ⚡缓存读取 / 🎯命中率。
+    public static func monthTooltip(monthKey: String, stats: TokenStats) -> String {
+        let hit = CompactFormatter.format(Int((stats.cacheHitRate * 100).rounded()))
+        return "\(monthKey) · 共 \(CompactFormatter.format(stats.realConsumptionTokens)) tokens\n"
+            + "请求 \(CompactFormatter.format(stats.requestCount))"
+            + " · ↑\(CompactFormatter.format(stats.inputTokens))"
+            + " · ↓\(CompactFormatter.format(stats.outputTokens))"
+            + " · ⚡\(CompactFormatter.format(stats.cacheReadTokens))"
+            + " · 🎯\(hit)%"
+    }
+
+    /// 柱宽：月列带宽度（起点列左缘到终点列右缘）的 60%，夹在 10…28pt。
+    public static func monthBarWidth(bandWidth: CGFloat) -> CGFloat {
+        min(max((bandWidth * 0.6).rounded(), 10), 28)
+    }
+
+    /// 月列带的左缘 / 右缘（网格坐标系，包含本列格子宽度）。
+    public static func monthBandRange(_ bar: MonthBar) -> (start: CGFloat, end: CGFloat) {
+        let start = CGFloat(bar.startColumn) * cellStep
+        let end = CGFloat(bar.endColumn) * cellStep + cellSize
+        return (start, end)
+    }
+
+    /// 柱高：线性刻度，以可见窗口内最大月合计为满高；0 或最大值为 0 时为 0。
+    public static func monthBarHeight(value: Int, maxValue: Int, chartHeight: CGFloat) -> CGFloat {
+        guard value > 0, maxValue > 0 else { return 0 }
+        return chartHeight * CGFloat(value) / CGFloat(maxValue)
+    }
+
+    /// 柱状图坐标系里的点 → 命中的月份（整条月列带 × 柱状图全高；合计为 0 的月不命中）。
+    public static func monthBar(
+        at point: CGPoint,
+        in bars: [MonthBar],
+        chartHeight: CGFloat
+    ) -> MonthBar? {
+        guard point.x >= 0, point.x < gridWidth, point.y >= 0, point.y <= chartHeight else { return nil }
+        for bar in bars where bar.stats.realConsumptionTokens > 0 {
+            let range = monthBandRange(bar)
+            if point.x >= range.start, point.x <= range.end { return bar }
+        }
+        return nil
+    }
+
+    /// 月份气泡的左上角：柱顶上方、水平居中夹紧在网格宽度内；上方空间不足时放柱顶下方。
+    public static func monthTooltipOrigin(
+        bar: MonthBar,
+        maxValue: Int,
+        tooltipSize: CGSize,
+        chartHeight: CGFloat,
+        gridWidth: CGFloat = gridWidth
+    ) -> CGPoint {
+        let range = monthBandRange(bar)
+        let center = (range.start + range.end) / 2
+        let desiredX = center - tooltipSize.width / 2
+        let x = min(max(desiredX, 0), max(gridWidth - tooltipSize.width, 0))
+        let barHeight = monthBarHeight(value: bar.stats.realConsumptionTokens, maxValue: maxValue, chartHeight: chartHeight)
+        let top = chartHeight - barHeight
+        let above = top - tooltipSize.height - tooltipGap
+        let y = above >= 0 ? above : top + tooltipGap
+        return CGPoint(x: x, y: min(max(y, 0), max(gridHeight - tooltipSize.height, 0)))
+    }
+
     // MARK: - 渲染快照
 
     /// 可见窗口内的历史每日用量 → 标题合计 / 空历史提示 / 每格强度档位 / 月份与周几标签。
@@ -241,14 +364,23 @@ public enum UsageHeatmapModel {
             )
         }
 
+        let labels = monthLabels(grid: grid)
         return Snapshot(
             title: "过去一年共 \(CompactFormatter.format(total)) tokens",
             hint: hasData ? nil : emptyHint,
             totalTokens: total,
             cells: cells,
             visibleKeys: visibleKeys,
-            monthLabels: monthLabels(grid: grid),
-            weekdayLabels: weekdayLabels
+            monthLabels: labels,
+            weekdayLabels: weekdayLabels,
+            monthBars: monthBars(
+                entries: entries,
+                grid: grid,
+                visibleKeys: visibleKeys,
+                labels: labels,
+                now: now,
+                calendar: calendar
+            )
         )
     }
 
