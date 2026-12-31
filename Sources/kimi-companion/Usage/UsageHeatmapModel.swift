@@ -324,42 +324,6 @@ public enum UsageHeatmapModel {
         return nil
     }
 
-    /// 月份气泡的左上角：柱顶上方、水平居中夹紧在网格宽度内；上方空间不足时放柱顶下方。
-    public static func monthTooltipOrigin(
-        bar: MonthBar,
-        maxValue: Int,
-        tooltipSize: CGSize,
-        chartHeight: CGFloat,
-        containerWidth: CGFloat = gridWidth
-    ) -> CGPoint {
-        let range = monthBandRange(bar)
-        let barHeight = monthBarHeight(value: bar.stats.realConsumptionTokens, maxValue: maxValue, chartHeight: chartHeight)
-        let top = chartHeight - barHeight
-        return clampedTooltipOrigin(
-            anchorCenterX: (range.start + range.end) / 2,
-            aboveY: top - tooltipSize.height - tooltipGap,
-            belowY: top + tooltipGap,
-            tooltipSize: tooltipSize,
-            containerWidth: containerWidth,
-            containerHeight: chartHeight
-        )
-    }
-
-    /// 悬停气泡定位（单日与月份共用）：水平居中夹紧在容器宽度内，上方空间不足时用下方位置，纵向夹紧在容器高度内。
-    private static func clampedTooltipOrigin(
-        anchorCenterX: CGFloat,
-        aboveY: CGFloat,
-        belowY: CGFloat,
-        tooltipSize: CGSize,
-        containerWidth: CGFloat,
-        containerHeight: CGFloat
-    ) -> CGPoint {
-        let desiredX = anchorCenterX - tooltipSize.width / 2
-        let x = min(max(desiredX, 0), max(containerWidth - tooltipSize.width, 0))
-        let y = aboveY >= 0 ? aboveY : belowY
-        return CGPoint(x: x, y: min(max(y, 0), max(containerHeight - tooltipSize.height, 0)))
-    }
-
     // MARK: - 渲染快照
 
     /// 可见窗口内的历史每日用量 → 标题合计 / 空历史提示 / 每格强度档位 / 月份与周几标签。
@@ -426,7 +390,10 @@ public enum UsageHeatmapModel {
     public static let cellSize: CGFloat = 11
     public static let cellSpacing: CGFloat = 3
     public static let cellStep: CGFloat = cellSize + cellSpacing
-    public static let tooltipGap: CGFloat = 6
+    /// 悬停气泡本体之外的阴影外扩余量（定位时计入可见外缘）。
+    public static let tooltipShadowMargin: CGFloat = 8
+    /// 指针到气泡阴影可见外缘的最小间隙。
+    public static let tooltipPointerGap: CGFloat = 4
     public static let gridWidth: CGFloat = CGFloat(weekCount) * cellSize
         + CGFloat(weekCount - 1) * cellSpacing
     public static let gridHeight: CGFloat = CGFloat(rowsPerWeek) * cellSize
@@ -448,24 +415,39 @@ public enum UsageHeatmapModel {
         return cell
     }
 
-    /// GitHub 风格悬停提示的左上角：默认在格子上方，首行 / 空间不足时放格子下方；水平夹紧在网格内。
+    /// 悬停气泡左上角（单日与月份共用）：以指针为锚点，默认放在指针右下方（偏移含阴影余量与指针间隙）；
+    /// 右侧 / 下方放不下时按轴独立翻到左侧 / 上方；某轴两侧都放不下时夹紧到内容区边缘。
     public static func tooltipOrigin(
-        column: Int,
-        row: Int,
+        pointer: CGPoint,
         tooltipSize: CGSize,
-        gridWidth: CGFloat = gridWidth,
-        gridHeight: CGFloat = gridHeight
+        containerSize: CGSize
     ) -> CGPoint {
-        let cellX = CGFloat(column) * cellStep
-        let cellY = CGFloat(row) * cellStep
-        return clampedTooltipOrigin(
-            anchorCenterX: cellX + cellSize / 2,
-            aboveY: cellY - tooltipSize.height - tooltipGap,
-            belowY: cellY + cellSize + tooltipGap,
-            tooltipSize: tooltipSize,
-            containerWidth: gridWidth,
-            containerHeight: gridHeight
-        )
+        let offset = tooltipPointerGap + tooltipShadowMargin
+        let minX = tooltipShadowMargin
+        let maxX = max(containerSize.width - tooltipSize.width - tooltipShadowMargin, minX)
+        let rightX = pointer.x + offset
+        let leftX = pointer.x - offset - tooltipSize.width
+        let x: CGFloat
+        if rightX <= maxX {
+            x = rightX
+        } else if leftX >= minX {
+            x = leftX
+        } else {
+            x = pointer.x >= containerSize.width / 2 ? minX : maxX
+        }
+        let minY = tooltipShadowMargin
+        let maxY = max(containerSize.height - tooltipSize.height - tooltipShadowMargin, minY)
+        let belowY = pointer.y + offset
+        let aboveY = pointer.y - offset - tooltipSize.height
+        let y: CGFloat
+        if belowY <= maxY {
+            y = belowY
+        } else if aboveY >= minY {
+            y = aboveY
+        } else {
+            y = pointer.y >= containerSize.height / 2 ? minY : maxY
+        }
+        return CGPoint(x: x, y: y)
     }
 
     // MARK: - 文案

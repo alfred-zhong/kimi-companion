@@ -147,32 +147,72 @@ extension SelfCheck {
             check("Heatmap.hitTest.futureNotHovered", false)
         }
 
-        // 悬停提示定位：空间够就放格子上方，首行放下方；左右越界向网格内夹紧。
-        let tipSize = CGSize(width: 200, height: 40)
-        let above = UsageHeatmapModel.tooltipOrigin(
-            column: 20, row: 4, tooltipSize: tipSize,
-            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        // 悬停气泡定位：以指针为锚点，默认放在右下方（12pt 间隙 + 8pt 阴影余量），
+        // 右 / 下放不下时按轴独立翻到左 / 上，两侧都放不下夹紧到内容区边缘（保留阴影余量）。
+        let tipSize = CGSize(width: 360, height: 56)
+        let container = CGSize(width: 820, height: 320)
+        let gap = UsageHeatmapModel.tooltipPointerGap
+        let shadow = UsageHeatmapModel.tooltipShadowMargin
+        let offset = gap + shadow
+        let inside = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 100, y: 100),
+            tooltipSize: tipSize,
+            containerSize: container
         )
-        let expectedAboveX: CGFloat = 20 * step + UsageHeatmapModel.cellSize / 2 - tipSize.width / 2
-        let expectedAboveY: CGFloat = 4 * step - tipSize.height - UsageHeatmapModel.tooltipGap
-        check("Heatmap.tooltipOrigin.above", above.x == expectedAboveX && above.y == expectedAboveY)
-        let below = UsageHeatmapModel.tooltipOrigin(
-            column: 20, row: 0, tooltipSize: tipSize,
-            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        check("Heatmap.tooltipOrigin.rightBelow",
+              inside.x == 100 + offset && inside.y == 100 + offset)
+        let flipX = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 700, y: 100),
+            tooltipSize: tipSize,
+            containerSize: container
         )
-        check("Heatmap.tooltipOrigin.row0Below",
-              below.y == UsageHeatmapModel.cellSize + UsageHeatmapModel.tooltipGap)
-        let leftClamp = UsageHeatmapModel.tooltipOrigin(
-            column: 0, row: 4, tooltipSize: tipSize,
-            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        check("Heatmap.tooltipOrigin.flipLeft",
+              flipX.x == 700 - offset - tipSize.width && flipX.y == 100 + offset)
+        let flipY = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 100, y: 250),
+            tooltipSize: tipSize,
+            containerSize: container
         )
-        check("Heatmap.tooltipOrigin.clampedLeft", leftClamp.x == 0)
-        let rightClamp = UsageHeatmapModel.tooltipOrigin(
-            column: 52, row: 4, tooltipSize: tipSize,
-            gridWidth: UsageHeatmapModel.gridWidth, gridHeight: UsageHeatmapModel.gridHeight
+        check("Heatmap.tooltipOrigin.flipAbove",
+              flipY.x == 100 + offset && flipY.y == 250 - offset - tipSize.height)
+        let flipBoth = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 700, y: 250),
+            tooltipSize: tipSize,
+            containerSize: container
         )
-        check("Heatmap.tooltipOrigin.clampedRight",
-              rightClamp.x == UsageHeatmapModel.gridWidth - tipSize.width)
+        check("Heatmap.tooltipOrigin.flipBoth",
+              flipBoth.x == 700 - offset - tipSize.width && flipBoth.y == 250 - offset - tipSize.height)
+        let narrow = CGSize(width: 400, height: 100)
+        let clampBoth = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 200, y: 50),
+            tooltipSize: tipSize,
+            containerSize: narrow
+        )
+        check("Heatmap.tooltipOrigin.clampWhenNeitherFits",
+              clampBoth.x == shadow && clampBoth.y == shadow)
+        let clampLow = UsageHeatmapModel.tooltipOrigin(
+            pointer: CGPoint(x: 20, y: 30),
+            tooltipSize: tipSize,
+            containerSize: narrow
+        )
+        check("Heatmap.tooltipOrigin.clampLowSide",
+              clampLow.x == narrow.width - tipSize.width - shadow
+              && clampLow.y == narrow.height - tipSize.height - shadow)
+        // 气泡可见外缘（本体 + 阴影余量）与指针之间始终留着指针间隙。
+        let normalPointer = CGPoint(x: 51, y: 95)
+        let normalOrigin = UsageHeatmapModel.tooltipOrigin(
+            pointer: normalPointer,
+            tooltipSize: tipSize,
+            containerSize: CGSize(width: 840, height: 320)
+        )
+        let visibleMinX = normalOrigin.x - shadow
+        let visibleMaxX = normalOrigin.x + tipSize.width + shadow
+        let visibleMinY = normalOrigin.y - shadow
+        let visibleMaxY = normalOrigin.y + tipSize.height + shadow
+        check("Heatmap.tooltipOrigin.gapKeptX",
+              normalPointer.x <= visibleMinX - gap || normalPointer.x >= visibleMaxX + gap)
+        check("Heatmap.tooltipOrigin.gapKeptY",
+              normalPointer.y <= visibleMinY - gap || normalPointer.y >= visibleMaxY + gap)
 
         // 月份柱状图：按月份标签分带、按自然月汇总可见日（首尾月跨列仍归自然月）、当月份标记。
         let monthEntries: [String: TokenStats] = [
@@ -249,55 +289,7 @@ extension SelfCheck {
               && UsageHeatmapModel.monthBar(at: CGPoint(x: decX, y: chartH + 1), in: monthSnap.monthBars, chartHeight: chartH) == nil
               && UsageHeatmapModel.monthBar(at: CGPoint(x: UsageHeatmapModel.gridWidth + 1, y: 20), in: monthSnap.monthBars, chartHeight: chartH) == nil)
 
-        // 月份气泡定位：柱顶上方，水平夹紧在网格宽度内；上方空间不足放柱顶下方。
-        let monthTipSize = CGSize(width: 200, height: 40)
-        let midBar = UsageHeatmapModel.MonthBar(
-            monthKey: "2026-06", startColumn: 10, endColumn: 12,
-            stats: TokenStats(outputTokens: 200), isCurrentMonth: false
-        )
-        let midOrigin = UsageHeatmapModel.monthTooltipOrigin(
-            bar: midBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
-        )
-        let midCenter: CGFloat = (CGFloat(10) * step + CGFloat(12) * step + UsageHeatmapModel.cellSize) / 2
-        check("Heatmap.monthTooltipOrigin.above",
-              midOrigin.x == midCenter - monthTipSize.width / 2
-              && midOrigin.y == 48 - monthTipSize.height - UsageHeatmapModel.tooltipGap)
-        let topBar = UsageHeatmapModel.MonthBar(
-            monthKey: "2026-06", startColumn: 10, endColumn: 12,
-            stats: TokenStats(outputTokens: 400), isCurrentMonth: false
-        )
-        let topOrigin = UsageHeatmapModel.monthTooltipOrigin(
-            bar: topBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
-        )
-        check("Heatmap.monthTooltipOrigin.noRoomBelow",
-              topOrigin.y == UsageHeatmapModel.tooltipGap)
-        let tallTipSize = CGSize(width: 200, height: 56)
-        let midTallOrigin = UsageHeatmapModel.monthTooltipOrigin(
-            bar: midBar, maxValue: 400, tooltipSize: tallTipSize, chartHeight: chartH
-        )
-        check("Heatmap.monthTooltipOrigin.clampedBottomToChart",
-              midTallOrigin.y == chartH - tallTipSize.height)
-        let leftBar = UsageHeatmapModel.MonthBar(
-            monthKey: "2026-06", startColumn: 0, endColumn: 2,
-            stats: TokenStats(outputTokens: 200), isCurrentMonth: false
-        )
-        check("Heatmap.monthTooltipOrigin.clampedLeft",
-              UsageHeatmapModel.monthTooltipOrigin(
-                  bar: leftBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
-              ).x == 0)
-        check("Heatmap.monthTooltipOrigin.clampedRight",
-              UsageHeatmapModel.monthTooltipOrigin(
-                  bar: midBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH,
-                  containerWidth: 220
-              ).x == 20)
-        if let decBar = monthSnap.monthBars.first(where: { $0.monthKey == "2026-12" }) {
-            check("Heatmap.monthTooltipOrigin.clampedRightOnGrid",
-                  UsageHeatmapModel.monthTooltipOrigin(
-                      bar: decBar, maxValue: 400, tooltipSize: monthTipSize, chartHeight: chartH
-                  ).x == UsageHeatmapModel.gridWidth - monthTipSize.width)
-        } else {
-            check("Heatmap.monthTooltipOrigin.clampedRightOnGrid", false)
-        }
+        // 月份气泡与单日气泡共用 tooltipOrigin（指针锚定），无独立的柱顶锚定规则。
 
         // 月初：当月周日都落在上个月时，月份标签没有当月条目，仍补一根当月柱不漏算可见日。
         let monthStart = shanghai(2026, 12, 2, 10, 0)

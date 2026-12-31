@@ -141,28 +141,38 @@ private final class HeatmapClock: ObservableObject {
     }
 }
 
-/// 悬停状态：当前指针命中的格子 key 或月份 key（nil = 无悬停 / 落在空格或未来格）。
+/// 悬停状态：当前指针命中的格子 key 或月份 key（nil = 无悬停 / 落在空格或未来格），
+/// 以及指针在窗口内容坐标系里的位置（每次指针移动都会更新，气泡连续跟随）。
 /// 网格与柱状图共用这一份状态、同时只出一个气泡（进入一边即清掉另一边）。
 /// 用 `ObservableObject` 承载（视图不得用 `@State` 等宏展开属性），坐标由
 /// `onContinuousHover` 即时回传，不经过系统 tooltip 的延迟。
 private final class HeatmapHoverState: ObservableObject {
-    @Published var hoveredKey: String?
-    @Published var hoveredMonthKey: String?
+    @Published private(set) var hoveredKey: String?
+    @Published private(set) var hoveredMonthKey: String?
+    @Published private(set) var pointer: CGPoint?
 
-    func hoverDay(_ key: String?) {
+    func hoverDay(_ key: String?, pointer: CGPoint) {
         if hoveredKey != key { hoveredKey = key }
+        if self.pointer != pointer { self.pointer = pointer }
         if key != nil, hoveredMonthKey != nil { hoveredMonthKey = nil }
     }
 
-    func hoverMonth(_ monthKey: String?) {
+    func hoverMonth(_ monthKey: String?, pointer: CGPoint) {
         if hoveredMonthKey != monthKey { hoveredMonthKey = monthKey }
+        if self.pointer != pointer { self.pointer = pointer }
         if monthKey != nil, hoveredKey != nil { hoveredKey = nil }
     }
 
     func clear() {
         if hoveredKey != nil { hoveredKey = nil }
         if hoveredMonthKey != nil { hoveredMonthKey = nil }
+        if pointer != nil { pointer = nil }
     }
+}
+
+/// 窗口内容坐标系：气泡定位与指针回传共用，范围是整个内容区域（含标题 / 网格 / 图例 / 柱状图）。
+private enum HeatmapSpace {
+    static let content = "heatmapContent"
 }
 
 /// 热力图窗口内容。
@@ -178,54 +188,77 @@ private struct UsageHeatmapView: View {
 
     var body: some View {
         let snapshot = UsageHeatmapModel.render(entries: archive.entries, now: clock.now)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(snapshot.title)
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button(UsageHeatmapModel.scanButtonLabel(isScanning: coordinator.isScanning)) {
-                    coordinator.scan()
-                }
-                .disabled(coordinator.isScanning)
-            }
-            if let hint = snapshot.hint {
-                Text(hint)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            if let failure = coordinator.lastScanFailure {
-                Text(UsageHeatmapModel.scanFailureText(failure))
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 10)
-                    MonthLabelsRow(labels: snapshot.monthLabels)
-                }
-                HStack(alignment: .top, spacing: 6) {
-                    WeekdayLabelsColumn(labels: snapshot.weekdayLabels)
-                        .frame(width: HeatmapMetrics.rowLabelWidth)
-                    HeatmapGrid(cells: snapshot.cells, entries: archive.entries, hover: hover)
-                }
-                HStack(spacing: 6) {
-                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        HeatmapLegend()
+        GeometryReader { proxy in
+            ZStack(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(snapshot.title)
+                            .font(.title3.weight(.semibold))
+                        Spacer()
+                        Button(UsageHeatmapModel.scanButtonLabel(isScanning: coordinator.isScanning)) {
+                            coordinator.scan()
+                        }
+                        .disabled(coordinator.isScanning)
                     }
-                    .frame(width: HeatmapMetrics.gridWidth)
+                    if let hint = snapshot.hint {
+                        Text(hint)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let failure = coordinator.lastScanFailure {
+                        Text(UsageHeatmapModel.scanFailureText(failure))
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 10)
+                            MonthLabelsRow(labels: snapshot.monthLabels)
+                        }
+                        HStack(alignment: .top, spacing: 6) {
+                            WeekdayLabelsColumn(labels: snapshot.weekdayLabels)
+                                .frame(width: HeatmapMetrics.rowLabelWidth)
+                            HeatmapGrid(cells: snapshot.cells, hover: hover)
+                        }
+                        HStack(spacing: 6) {
+                            Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
+                            HStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                HeatmapLegend()
+                            }
+                            .frame(width: HeatmapMetrics.gridWidth)
+                        }
+                        HStack(alignment: .top, spacing: 6) {
+                            Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
+                            MonthBarChart(bars: snapshot.monthBars, hover: hover)
+                        }
+                        .padding(.top, 16)
+                    }
+                    Spacer(minLength: 0)
                 }
-                HStack(alignment: .top, spacing: 6) {
-                    Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
-                    MonthBarChart(bars: snapshot.monthBars, hover: hover)
+                .padding(20)
+
+                if let (text, pointer) = hoveredTooltip(snapshot: snapshot, entries: archive.entries) {
+                    HeatmapTooltipView(text: text)
+                        .positionedTooltip(
+                            at: UsageHeatmapModel.tooltipOrigin(
+                                pointer: pointer,
+                                tooltipSize: HeatmapMetrics.tooltipSize,
+                                containerSize: proxy.size
+                            ),
+                            in: HeatmapMetrics.tooltipSize
+                        )
+                        .allowsHitTesting(false)
                 }
-                .padding(.top, 16)
             }
-            Spacer(minLength: 0)
+            .coordinateSpace(name: HeatmapSpace.content)
+            .frame(
+                width: proxy.size.width,
+                height: proxy.size.height,
+                alignment: .topLeading
+            )
         }
-        .padding(20)
         .frame(
             minWidth: UsageHeatmapWindowController.minimumSize.width,
             maxWidth: .infinity,
@@ -233,6 +266,21 @@ private struct UsageHeatmapView: View {
             maxHeight: .infinity,
             alignment: .topLeading
         )
+    }
+
+    private func hoveredTooltip(
+        snapshot: UsageHeatmapModel.Snapshot,
+        entries: [String: TokenStats]
+    ) -> (String, CGPoint)? {
+        guard let pointer = hover.pointer else { return nil }
+        if let key = hover.hoveredKey {
+            return (UsageHeatmapModel.tooltip(dayKey: key, stats: entries[key]), pointer)
+        }
+        if let monthKey = hover.hoveredMonthKey,
+           let bar = snapshot.monthBars.first(where: { $0.monthKey == monthKey }) {
+            return (UsageHeatmapModel.monthTooltip(monthKey: monthKey, stats: bar.stats), pointer)
+        }
+        return nil
     }
 }
 
@@ -279,11 +327,11 @@ private struct WeekdayLabelsColumn: View {
 
 private struct HeatmapGrid: View {
     let cells: [UsageHeatmapModel.HeatmapCell]
-    let entries: [String: TokenStats]
     @ObservedObject var hover: HeatmapHoverState
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
+        GeometryReader { proxy in
+            let origin = proxy.frame(in: .named(HeatmapSpace.content)).origin
             HStack(alignment: .top, spacing: HeatmapMetrics.cellSpacing) {
                 ForEach(0..<UsageHeatmapModel.weekCount, id: \.self) { column in
                     VStack(spacing: HeatmapMetrics.cellSpacing) {
@@ -293,36 +341,19 @@ private struct HeatmapGrid: View {
                     }
                 }
             }
-            if let hovered = hoveredCell {
-                HeatmapTooltipView(
-                    text: UsageHeatmapModel.tooltip(dayKey: hovered.key, stats: entries[hovered.key])
-                )
-                .positionedTooltip(
-                    at: UsageHeatmapModel.tooltipOrigin(
-                        column: hovered.column,
-                        row: hovered.row,
-                        tooltipSize: HeatmapMetrics.tooltipSize
-                    ),
-                    in: HeatmapMetrics.tooltipSize
-                )
-                .allowsHitTesting(false)
+            .frame(width: HeatmapMetrics.gridWidth, height: UsageHeatmapModel.gridHeight, alignment: .topLeading)
+            .onContinuousHover(coordinateSpace: .named(HeatmapSpace.content)) { phase in
+                switch phase {
+                case .active(let location):
+                    let local = CGPoint(x: location.x - origin.x, y: location.y - origin.y)
+                    let key = UsageHeatmapModel.cell(at: local, in: cells)?.key
+                    hover.hoverDay(key, pointer: location)
+                case .ended:
+                    hover.clear()
+                }
             }
         }
-        .frame(width: HeatmapMetrics.gridWidth, height: UsageHeatmapModel.gridHeight, alignment: .topLeading)
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let location):
-                let key = UsageHeatmapModel.cell(at: location, in: cells)?.key
-                hover.hoverDay(key)
-            case .ended:
-                hover.clear()
-            }
-        }
-    }
-
-    private var hoveredCell: UsageHeatmapModel.HeatmapCell? {
-        guard let key = hover.hoveredKey else { return nil }
-        return cells.first { $0.key == key && !$0.isFuture }
+        .frame(width: HeatmapMetrics.gridWidth, height: UsageHeatmapModel.gridHeight)
     }
 
     @ViewBuilder
@@ -362,44 +393,34 @@ private struct MonthBarChart: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.12))
-                .frame(width: HeatmapMetrics.gridWidth, height: 1)
-                .offset(y: HeatmapMetrics.chartHeight - 1)
-            ForEach(Array(bars.enumerated()), id: \.offset) { _, bar in
-                barView(bar)
+        GeometryReader { proxy in
+            let origin = proxy.frame(in: .named(HeatmapSpace.content)).origin
+            ZStack(alignment: .topLeading) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: HeatmapMetrics.gridWidth, height: 1)
+                    .offset(y: HeatmapMetrics.chartHeight - 1)
+                ForEach(Array(bars.enumerated()), id: \.offset) { _, bar in
+                    barView(bar)
+                }
             }
-            if let hovered = bars.first(where: { $0.monthKey == hover.hoveredMonthKey }) {
-                HeatmapTooltipView(
-                    text: UsageHeatmapModel.monthTooltip(monthKey: hovered.monthKey, stats: hovered.stats)
-                )
-                .positionedTooltip(
-                    at: UsageHeatmapModel.monthTooltipOrigin(
-                        bar: hovered,
-                        maxValue: maxValue,
-                        tooltipSize: HeatmapMetrics.tooltipSize,
+            .frame(width: HeatmapMetrics.gridWidth, height: HeatmapMetrics.chartHeight, alignment: .topLeading)
+            .onContinuousHover(coordinateSpace: .named(HeatmapSpace.content)) { phase in
+                switch phase {
+                case .active(let location):
+                    let local = CGPoint(x: location.x - origin.x, y: location.y - origin.y)
+                    let monthKey = UsageHeatmapModel.monthBar(
+                        at: local,
+                        in: bars,
                         chartHeight: HeatmapMetrics.chartHeight
-                    ),
-                    in: HeatmapMetrics.tooltipSize
-                )
-                .allowsHitTesting(false)
+                    )?.monthKey
+                    hover.hoverMonth(monthKey, pointer: location)
+                case .ended:
+                    hover.clear()
+                }
             }
         }
-        .frame(width: HeatmapMetrics.gridWidth, height: HeatmapMetrics.chartHeight, alignment: .topLeading)
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let location):
-                let monthKey = UsageHeatmapModel.monthBar(
-                    at: location,
-                    in: bars,
-                    chartHeight: HeatmapMetrics.chartHeight
-                )?.monthKey
-                hover.hoverMonth(monthKey)
-            case .ended:
-                hover.clear()
-            }
-        }
+        .frame(width: HeatmapMetrics.gridWidth, height: HeatmapMetrics.chartHeight)
     }
 
     @ViewBuilder
