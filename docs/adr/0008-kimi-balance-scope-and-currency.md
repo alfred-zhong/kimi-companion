@@ -4,7 +4,7 @@
 
 ## Status
 
-已采纳（Accepted）。部分修订 [0002](0002-credentials-from-config-toml.md) 的凭据来源范围：`Kimi` 是唯一从 `[services.*]` 取凭据的 provider，其余 provider 不变。
+已采纳（Accepted）。部分修订 [0002](0002-credentials-from-config-toml.md) 的凭据来源范围：`Kimi` 是唯一从 `[services.*]` 取凭据的 provider，其余 provider 不变。「让 app 自存 key」的否决项有一个语音输入专属例外，见 [0025](0025-voice-input-dedicated-credential.md)：语音输入不属任何 Provider 账目，用独立的 DeepSeek API Key 存 UserDefaults。
 
 ## Context
 

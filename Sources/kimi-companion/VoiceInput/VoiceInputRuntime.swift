@@ -65,7 +65,6 @@ final class VoiceInputPermissions {
 /// 主线程独占；`AppDelegate` 启动时创建并保持存活。
 final class VoiceInputRuntime {
     private let settings: SettingsStore
-    private let configSource: KimiConfigSource
     private let permissions = VoiceInputPermissions()
     private let scheduler = VoiceTimerScheduler()
     private let overlay = VoiceInputOverlayPresenter()
@@ -78,9 +77,8 @@ final class VoiceInputRuntime {
     private var activationObserver: NSObjectProtocol?
     private(set) var coordinator: VoiceInputCoordinator!
 
-    init(settings: SettingsStore, configSource: KimiConfigSource) {
+    init(settings: SettingsStore) {
         self.settings = settings
-        self.configSource = configSource
 
         let ports = VoiceInputCoordinator.Ports(
             recorder: recorder,
@@ -114,8 +112,9 @@ final class VoiceInputRuntime {
                 self?.overlay.show(state)
             },
             permissions: { [permissions] in permissions.snapshot() },
-            credentialAvailability: { [configSource] in
-                VoiceDeepSeekCredential.availability(from: configSource)
+            credentialAvailability: { [weak settings] in
+                guard let settings else { return .unavailable(VoiceCredentialIssue.apiKeyMissing.message) }
+                return VoiceDeepSeekCredential.availability(from: settings)
             },
             isEnabled: { [weak settings] in settings?.voiceInputEnabled ?? false },
             isOrganizeEnabled: { [weak settings] in settings?.voiceInputOrganizeEnabled ?? false },
@@ -125,21 +124,21 @@ final class VoiceInputRuntime {
         self.coordinator = VoiceInputCoordinator(ports: ports)
     }
 
-    /// 网络请求前现读 DeepSeek 凭据，并在主线程回调结果。
+    /// 网络请求前现读独立 DeepSeek 凭据，并在主线程回调结果（每次读取最新设置项）。
     private func runWithCredential<T: Sendable>(
         _ work: @escaping (VoiceDeepSeekCredential) async -> Result<T, VoiceInputFailure>,
         completion: @escaping (Result<T, VoiceInputFailure>) -> Void
     ) {
-        let source = configSource
-        Task {
+        let store = settings
+        Task { @MainActor in
             let result: Result<T, VoiceInputFailure>
-            switch VoiceDeepSeekCredential.load(from: source) {
+            switch VoiceDeepSeekCredential.load(from: store) {
             case .success(let credential):
                 result = await work(credential)
             case .failure:
                 result = .failure(.credentialUnavailable)
             }
-            Task { @MainActor in completion(result) }
+            completion(result)
         }
     }
 
@@ -163,7 +162,13 @@ final class VoiceInputRuntime {
         )
         listener = triggerListener
         if settings.voiceInputEnabled {
-            triggerListener.start()
+            // 升级后旧的共用凭据不再计入：独立 Key 不可用时撤下持久化的启用开关，
+            // 避免每次按键都只能弹「凭据不可用」；偏好面板会显示具体原因。
+            if case .available = VoiceDeepSeekCredential.availability(from: settings) {
+                triggerListener.start()
+            } else {
+                settings.voiceInputEnabled = false
+            }
         }
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -186,7 +191,7 @@ final class VoiceInputRuntime {
         let snapshot = permissions.snapshot()
         settings.voiceInputMicrophoneGranted = snapshot.microphoneGranted
         settings.voiceInputAccessibilityGranted = snapshot.accessibilityGranted
-        let credential = VoiceDeepSeekCredential.availability(from: configSource)
+        let credential = VoiceDeepSeekCredential.availability(from: settings)
         let decision = VoiceInputPreferencesModel.enableDecision(permissions: snapshot, credential: credential)
         switch decision {
         case .allow:

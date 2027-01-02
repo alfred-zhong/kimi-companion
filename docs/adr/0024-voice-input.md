@@ -4,7 +4,7 @@
 
 ## Status
 
-已采纳（Accepted）。不修改 [0002](0002-credentials-from-config-toml.md) 的 `config.toml` 写入键清单（本功能只读 `[providers.DeepSeek]`）；不改变 [0020](0020-provider-enablement.md) 的 Provider 启用语义；沿用 [0004](0004-wire-log-read-cursor.md) / [0022](0022-usage-heatmap-history-archive.md) 的「运行期持久化只在 UserDefaults」约束。术语见 `GLOSSARY.md`（**语音输入**、**触发键**、**录音浮层**、**转写**、**整理**）。
+已采纳（Accepted）。凭据来源被 [0025](0025-voice-input-dedicated-credential.md) 修订：改为偏好设置里的独立 DeepSeek API Key 与接口地址，不再读 `[providers.DeepSeek]`。不修改 [0002](0002-credentials-from-config-toml.md) 的 `config.toml` 写入键清单；不改变 [0020](0020-provider-enablement.md) 的 Provider 启用语义；沿用 [0004](0004-wire-log-read-cursor.md) / [0022](0022-usage-heatmap-history-archive.md) 的「运行期持久化只在 UserDefaults」约束。术语见 `GLOSSARY.md`（**语音输入**、**触发键**、**录音浮层**、**转写**、**整理**）。
 
 ## Context
 

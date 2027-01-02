@@ -110,7 +110,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.sleepGuard = guard_
 
         // 语音输入：触发监听、录音器、上屏器、录音浮层与协调者。
-        let voiceRuntime = VoiceInputRuntime(settings: settings, configSource: configSource)
+        let voiceRuntime = VoiceInputRuntime(settings: settings)
         self.voiceInputRuntime = voiceRuntime
 
         let settingsCtrl = SettingsWindowController(

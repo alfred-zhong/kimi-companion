@@ -4,7 +4,7 @@ provider 凭据**只读** `~/.kimi-code/config.toml` 里 `[providers.<段名>].a
 
 ## Status
 
-已采纳（Accepted）。凭据来源范围被 [0008](0008-kimi-balance-scope-and-currency.md) 部分修订：`Kimi` 的凭据来自 `[services.moonshot_search]` / `[services.moonshot_fetch]`，其余 provider 仍只读 `[providers.<段名>]`。对 `config.toml` 的受控写入范围见 [0021](0021-commandcode-local-proxy.md)（`[providers.CommandCode].base_url`）与 [0023](0023-web-tools-local-proxy.md)（`[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url`）。
+已采纳（Accepted）。凭据来源范围被 [0008](0008-kimi-balance-scope-and-currency.md) 部分修订：`Kimi` 的凭据来自 `[services.moonshot_search]` / `[services.moonshot_fetch]`，其余 provider 仍只读 `[providers.<段名>]`。对 `config.toml` 的受控写入范围见 [0021](0021-commandcode-local-proxy.md)（`[providers.CommandCode].base_url`）与 [0023](0023-web-tools-local-proxy.md)（`[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url`）。另见 [0025](0025-voice-input-dedicated-credential.md)：语音输入的凭据改为偏好设置里的独立 DeepSeek API Key / 接口地址（存 UserDefaults），是 0008「app 自存 key」否决项的语音输入专属例外；其余凭据来源不变。
 
 ## Context
 

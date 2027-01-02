@@ -17,10 +17,13 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// Web 工具本地代理开关与原服务地址记录（ADR-0023）。
     static let webToolsProxyEnabledKey = "webToolsProxyEnabled"
     static let webToolsProxyUpstreamsKey = "webToolsProxyUpstreams"
-    /// 语音输入偏好：启用开关、触发键、识别后整理开关（ADR-0024）。
+    /// 语音输入偏好：启用开关、触发键、识别后整理开关（ADR-0024）；
+    /// 独立凭据：专用 DeepSeek API Key 与接口地址，存 UserDefaults、明文（ADR-0025）。
     static let voiceInputEnabledKey = "voiceInputEnabled"
     static let voiceInputTriggerKeyName = "voiceInputTriggerKey"
     static let voiceInputOrganizeEnabledKey = "voiceInputOrganizeEnabled"
+    static let voiceInputAPIKeyName = "voiceInputAPIKey"
+    static let voiceInputBaseURLName = "voiceInputBaseURL"
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
     public static let defaultCleanupKeepCount = 3
@@ -122,6 +125,34 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(voiceInputOrganizeEnabled, forKey: Self.voiceInputOrganizeEnabledKey) }
     }
 
+    /// 语音输入专用的 DeepSeek API Key（ADR-0025）。键不存在时为空字符串且不写盘；
+    /// 提交空白即清除该项，下次读取回退为空 = 未配置。
+    @Published public var voiceInputAPIKey: String {
+        didSet {
+            let trimmed = voiceInputAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if voiceInputAPIKey != trimmed { voiceInputAPIKey = trimmed }
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: Self.voiceInputAPIKeyName)
+            } else {
+                defaults.set(trimmed, forKey: Self.voiceInputAPIKeyName)
+            }
+        }
+    }
+
+    /// 语音输入专用的 DeepSeek 接口地址（ADR-0025）。留空即使用官方默认地址；
+    /// 提交空白即清除该项，下次读取回退为空字符串。
+    @Published public var voiceInputBaseURL: String {
+        didSet {
+            let trimmed = voiceInputBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if voiceInputBaseURL != trimmed { voiceInputBaseURL = trimmed }
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: Self.voiceInputBaseURLName)
+            } else {
+                defaults.set(trimmed, forKey: Self.voiceInputBaseURLName)
+            }
+        }
+    }
+
     /// 「语音输入」section 的运行期状态（不持久化）：权限快照与不能启用的原因说明。
     @Published public var voiceInputMicrophoneGranted: Bool = false
     @Published public var voiceInputAccessibilityGranted: Bool = false
@@ -195,6 +226,11 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
             defaults.set(trigger.rawValue, forKey: Self.voiceInputTriggerKeyName)
         }
         self.voiceInputTriggerKey = trigger
+        // 独立凭据：键不存在时读为空字符串且不凭空写盘；读取时去首尾空白。
+        self.voiceInputAPIKey = (defaults.string(forKey: Self.voiceInputAPIKeyName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.voiceInputBaseURL = (defaults.string(forKey: Self.voiceInputBaseURLName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 停用集合：缺省为空 = 全启用；未知 rawValue / 已不在 supported 里的值读取时忽略，
         // 但初始化不写盘——沿用「键不存在时不自愈」的纪律，等用户动开关时再收敛。
@@ -441,6 +477,38 @@ private struct SettingsView: View {
                     permissionRow(item)
                 }
                 LabeledContent {
+                    SettingsTextField(
+                        placeholder: "未配置",
+                        isSecure: true,
+                        value: store.voiceInputAPIKey,
+                        onCommit: { text in
+                            store.voiceInputAPIKey = text
+                            onVoiceInputRefresh()
+                        }
+                    )
+                    .frame(width: 260)
+                } label: {
+                    Text("独立 API Key")
+                }
+                LabeledContent {
+                    SettingsTextField(
+                        placeholder: VoiceDeepSeekCredential.defaultBaseURL,
+                        isSecure: false,
+                        value: store.voiceInputBaseURL,
+                        onCommit: { text in
+                            store.voiceInputBaseURL = text
+                            onVoiceInputRefresh()
+                        }
+                    )
+                    .frame(width: 260)
+                } label: {
+                    Text("接口地址")
+                }
+                Text("两项只用于语音输入，不读取 config.toml，与余额侧共用凭据及上方 DeepSeek 启用开关互不影响。API Key 回车或失焦时保存，留空即清除；接口地址留空使用官方默认地址。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                LabeledContent {
                     Toggle("启用语音输入", isOn: voiceInputEnabledBinding())
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -469,7 +537,7 @@ private struct SettingsView: View {
             } header: {
                 SettingsSectionHeader(
                     title: "语音输入",
-                    description: "按住触发键说话，松开后用 DeepSeek 转写并写入当前输入框。需要麦克风与辅助功能权限；凭据取自 config.toml 的 [providers.DeepSeek]，与上方 DeepSeek 启用开关无关。开启「识别后整理文本」后会先经 deepseek-flash 去掉口语词、纠错与断句。录音与文本只在内存，不保存历史。"
+                    description: "按住触发键说话，松开后用 DeepSeek 转写并写入当前输入框。需要麦克风与辅助功能权限；凭据为下方独立的 DeepSeek API Key 与接口地址。开启「识别后整理文本」后会先经 deepseek-flash 去掉口语词、纠错与断句。录音与文本只在内存，不保存历史。"
                 )
             }
             Section {
@@ -543,6 +611,70 @@ private struct SettingsView: View {
             maxHeight: .infinity,
             alignment: .topLeading
         )
+    }
+}
+
+/// 偏好面板的单行输入框（AppKit `NSTextField` / `NSSecureTextField`）：回车或失焦提交，
+/// 提交值去首尾空白；空 / 纯空白由调用方理解为清除。刻意不用 `@State`（CLT 环境限制）。
+private struct SettingsTextField: NSViewRepresentable {
+    let placeholder: String
+    let isSecure: Bool
+    let value: String
+    let onCommit: (String) -> Void
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var onCommit: ((String) -> Void)?
+        weak var field: NSTextField?
+        var isEditing = false
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            isEditing = true
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard isEditing else { return }
+            commit()
+        }
+
+        func commit() {
+            isEditing = false
+            guard let field else { return }
+            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if field.stringValue != trimmed { field.stringValue = trimmed }
+            onCommit?(trimmed)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+            // 结束编辑；若系统没有随之发出失焦通知则直接提交。
+            control.window?.makeFirstResponder(nil)
+            if isEditing { commit() }
+            return true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = isSecure ? NSSecureTextField() : NSTextField()
+        field.delegate = context.coordinator
+        field.placeholderString = placeholder
+        field.stringValue = value
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        context.coordinator.field = field
+        context.coordinator.onCommit = onCommit
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.onCommit = onCommit
+        field.placeholderString = placeholder
+        // 编辑中（以窗口的 field editor 为准）不被外部刷新覆盖；提交后由 store 回灌去空白后的值。
+        if field.currentEditor() == nil, field.stringValue != value {
+            field.stringValue = value
+        }
     }
 }
 

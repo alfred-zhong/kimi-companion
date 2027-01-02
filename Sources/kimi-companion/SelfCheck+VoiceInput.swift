@@ -296,7 +296,7 @@ extension SelfCheck {
         // 凭据不可用：不开始录音、不响提示音、显示失败原因、不粘贴。
         do {
             let h = VoiceHarness()
-            h.credential = .unavailable("config.toml 缺少 [providers.DeepSeek]")
+            h.credential = .unavailable("未配置独立 DeepSeek API Key")
             h.coordinator.triggerDown()
             check("Voice.Coord.credentialUnavailableNoRecording",
                   h.recorder.started == 0 && h.startTones == 0 && h.inserted.isEmpty)
@@ -404,26 +404,25 @@ extension SelfCheck {
             check("Voice.Audio.tonesDiffer", start != end)
         }
 
-        // 凭据读取：只读 [providers.DeepSeek] 内联 api_key 与 base_url。
+        // 凭据读取：只读偏好设置里的独立 API Key 与接口地址，不读 config.toml（ADR-0025）。
         do {
-            func tempSource(_ body: String) -> (KimiConfigSource, String) {
-                let dir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("voice-check-\(UUID().uuidString)")
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let path = dir.appendingPathComponent("config.toml").path
-                try? body.write(toFile: path, atomically: true, encoding: .utf8)
-                return (KimiConfigSource(configPath: path), dir.path)
+            func makeStore(_ suite: String) -> (SettingsStore, UserDefaults) {
+                let defaults = UserDefaults(suiteName: suite)!
+                return (SettingsStore(defaults: defaults, fallbackProvider: .deepseek), defaults)
             }
-            func cleanup(_ path: String) { try? FileManager.default.removeItem(atPath: path) }
+            func issue(_ result: Result<VoiceDeepSeekCredential, VoiceCredentialIssue>) -> VoiceCredentialIssue? {
+                if case .failure(let e) = result { return e }
+                return nil
+            }
 
+            // 独立 key + 显式接口地址；密钥与地址不写入 config.toml。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                base_url = "https://api.deepseek.com"
-                api_key = "sk-test"
-                type = "openai_responses"
-                """)
-                let result = VoiceDeepSeekCredential.load(from: source)
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "sk-test"
+                store.voiceInputBaseURL = "https://api.deepseek.com"
+                let result = VoiceDeepSeekCredential.load(from: store)
                 let cred = result.value
                 check("Voice.Cred.loaded", cred != nil)
                 check("Voice.Cred.apiKey", cred?.apiKey == "sk-test")
@@ -432,95 +431,115 @@ extension SelfCheck {
                 check("Voice.Cred.responsesURL",
                       cred?.responsesURL.absoluteString == "https://api.deepseek.com/responses")
                 check("Voice.Cred.availabilityAvailable",
-                      VoiceDeepSeekCredential.availability(from: source) == .available)
-                cleanup(dir)
+                      VoiceDeepSeekCredential.availability(from: store) == .available)
             }
+            // 密钥与地址去首尾空白；地址去尾部 /。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                base_url = "https://api.deepseek.com/"
-                api_key = "  sk-trim  "
-                """)
-                let cred = VoiceDeepSeekCredential.load(from: source).value
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "  sk-trim  "
+                store.voiceInputBaseURL = "  https://api.deepseek.com/  "
+                let cred = VoiceDeepSeekCredential.load(from: store).value
                 check("Voice.Cred.trimKey", cred?.apiKey == "sk-trim")
+                check("Voice.Cred.trimBase", cred?.baseURL == "https://api.deepseek.com")
                 check("Voice.Cred.trailingSlash", cred?.asrURL.absoluteString == "https://api.deepseek.com/v1/tools/asr")
-                cleanup(dir)
             }
+            // 接口地址留空回退官方默认。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                api_key = "sk-default-base"
-                """)
-                let cred = VoiceDeepSeekCredential.load(from: source).value
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "sk-default-base"
+                let cred = VoiceDeepSeekCredential.load(from: store).value
                 check("Voice.Cred.defaultBase", cred?.asrURL.absoluteString == "https://api.deepseek.com/v1/tools/asr")
-                cleanup(dir)
+                check("Voice.Cred.defaultBaseResponses", cred?.responsesURL.absoluteString == "https://api.deepseek.com/responses")
             }
+            // 独立 key 未填 / 全空白 → 不可用；即使 config.toml 里有共用 key 也不读取（严格独立）。
             do {
-                let (source, dir) = tempSource("""
-                [providers.Kimi]
-                api_key = "sk-other"
-                """)
-                let issue = issue(VoiceDeepSeekCredential.load(from: source))
-                check("Voice.Cred.missingSection", issue == .sectionMissing)
-                check("Voice.Cred.missingSectionReason",
-                      issue?.message.contains("DeepSeek") == true && issue?.message.isEmpty == false)
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("voice-check-\(UUID().uuidString)")
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let path = dir.appendingPathComponent("config.toml").path
+                try? """
+                [providers.DeepSeek]
+                base_url = "https://api.deepseek.com"
+                api_key = "sk-shared-config"
+                """.write(toFile: path, atomically: true, encoding: .utf8)
+                let configSource = KimiConfigSource(configPath: path)
+                check("Voice.Cred.configHasSharedKey",
+                      configSource.load().config?.provider("DeepSeek")?.apiKey == "sk-shared-config")
+                let missing = issue(VoiceDeepSeekCredential.load(from: store))
+                check("Voice.Cred.missingKey", missing == .apiKeyMissing && missing?.message.isEmpty == false)
+                check("Voice.Cred.missingKeyReason", missing?.message.contains("DeepSeek") == true)
                 check("Voice.Cred.availabilityUnavailable",
-                      VoiceDeepSeekCredential.availability(from: source) == .unavailable(issue?.message ?? ""))
-                cleanup(dir)
+                      VoiceDeepSeekCredential.availability(from: store) == .unavailable(missing?.message ?? ""))
+                store.voiceInputAPIKey = "   "
+                check("Voice.Cred.blankKey", issue(VoiceDeepSeekCredential.load(from: store)) == .apiKeyMissing)
+                try? FileManager.default.removeItem(atPath: dir.path)
             }
+            // 填了独立 key 就只用它，不拿 config.toml 的共用 key 顶替。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                api_key = "   "
-                """)
-                let issue = issue(VoiceDeepSeekCredential.load(from: source))
-                check("Voice.Cred.emptyKey", issue == .apiKeyEmpty && issue?.message.isEmpty == false)
-                cleanup(dir)
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "sk-independent"
+                check("Voice.Cred.usesOwnKeyOnly",
+                      VoiceDeepSeekCredential.load(from: store).value?.apiKey == "sk-independent")
             }
+            // 接口地址非 HTTPS 或不可解析 → 地址不可用。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                api_key_env = "DEEPSEEK_API_KEY"
-                """)
-                let issue = issue(VoiceDeepSeekCredential.load(from: source))
-                check("Voice.Cred.envKey", issue == .usesAPIKeyEnv && issue?.message.isEmpty == false)
-                cleanup(dir)
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "sk-insecure"
+                store.voiceInputBaseURL = "http://api.deepseek.com"
+                let invalid = issue(VoiceDeepSeekCredential.load(from: store))
+                check("Voice.Cred.invalidBaseURL", invalid == .invalidBaseURL && invalid?.message.isEmpty == false)
+                store.voiceInputBaseURL = "not a url"
+                check("Voice.Cred.unparsableBaseURL", issue(VoiceDeepSeekCredential.load(from: store)) == .invalidBaseURL)
+                store.voiceInputBaseURL = "ftp://api.deepseek.com"
+                check("Voice.Cred.ftpBaseURL", issue(VoiceDeepSeekCredential.load(from: store)) == .invalidBaseURL)
+                store.voiceInputBaseURL = "https://"
+                check("Voice.Cred.emptyHostBaseURL", issue(VoiceDeepSeekCredential.load(from: store)) == .invalidBaseURL)
             }
+            // 清空即未配置：写入后清空，键从 UserDefaults 移除且凭据变为不可用；改完立即生效。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                base_url = "http://api.deepseek.com"
-                api_key = "sk-insecure"
-                """)
-                let issue = issue(VoiceDeepSeekCredential.load(from: source))
-                check("Voice.Cred.invalidBaseURL", issue == .invalidBaseURL && issue?.message.isEmpty == false)
-                cleanup(dir)
-            }
-            do {
-                let (source, dir) = tempSource("not = [valid")
-                check("Voice.Cred.malformed",
-                      issue(VoiceDeepSeekCredential.load(from: source)) == .configMalformed)
-                cleanup(dir)
-            }
-            do {
-                let missing = KimiConfigSource(configPath: "/tmp/voice-check-missing-\(UUID().uuidString)/config.toml")
-                check("Voice.Cred.unreadable",
-                      issue(VoiceDeepSeekCredential.load(from: missing)) == .configUnreadable)
+                let suite = "voice-cred-\(UUID().uuidString)"
+                let (store, defaults) = makeStore(suite)
+                defer { defaults.removePersistentDomain(forName: suite) }
+                store.voiceInputAPIKey = "sk-temp"
+                store.voiceInputBaseURL = "https://voice.example"
+                check("Voice.Cred.liveConfigured",
+                      VoiceDeepSeekCredential.load(from: store).value?.apiKey == "sk-temp")
+                store.voiceInputAPIKey = "sk-rotated"
+                check("Voice.Cred.liveRotated",
+                      VoiceDeepSeekCredential.load(from: store).value?.apiKey == "sk-rotated")
+                store.voiceInputBaseURL = "https://voice2.example/"
+                check("Voice.Cred.liveBaseURLChanged",
+                      VoiceDeepSeekCredential.load(from: store).value?.asrURL.absoluteString
+                          == "https://voice2.example/v1/tools/asr")
+                store.voiceInputAPIKey = ""
+                check("Voice.Cred.clearedKeyRemoved",
+                      defaults.object(forKey: SettingsStore.voiceInputAPIKeyName) == nil)
+                check("Voice.Cred.clearedUnavailable",
+                      issue(VoiceDeepSeekCredential.load(from: store)) == .apiKeyMissing)
+                store.voiceInputBaseURL = "   "
+                check("Voice.Cred.clearedBaseRemoved",
+                      defaults.object(forKey: SettingsStore.voiceInputBaseURLName) == nil)
             }
             // DeepSeek 在偏好里被停用不影响语音输入凭据（对齐 ADR-0020）。
             do {
-                let (source, dir) = tempSource("""
-                [providers.DeepSeek]
-                api_key = "sk-disabled-provider"
-                """)
                 let suite = "voice-cred-\(UUID().uuidString)"
-                let defaults = UserDefaults(suiteName: suite)!
+                let (store, defaults) = makeStore(suite)
                 defer { defaults.removePersistentDomain(forName: suite) }
-                let store = SettingsStore(defaults: defaults, fallbackProvider: .deepseek)
+                store.voiceInputAPIKey = "sk-disabled-provider"
                 store.setEnabled(false, for: .deepseek)
                 check("Voice.Cred.independentOfProviderToggle",
-                      VoiceDeepSeekCredential.load(from: source).value?.apiKey == "sk-disabled-provider")
-                cleanup(dir)
+                      VoiceDeepSeekCredential.load(from: store).value?.apiKey == "sk-disabled-provider")
             }
         }
     }
@@ -718,17 +737,50 @@ extension SelfCheck {
             check("Voice.Settings.defaultDisabled", store.voiceInputEnabled == false)
             check("Voice.Settings.defaultTrigger", store.voiceInputTriggerKey == .rightCommand)
             check("Voice.Settings.defaultOrganize", store.voiceInputOrganizeEnabled == false)
+            check("Voice.Settings.defaultAPIKey", store.voiceInputAPIKey.isEmpty)
+            check("Voice.Settings.defaultBaseURL", store.voiceInputBaseURL.isEmpty)
             check("Voice.Settings.noWriteWhenMissing",
                   defaults.object(forKey: SettingsStore.voiceInputEnabledKey) == nil
                     && defaults.object(forKey: SettingsStore.voiceInputTriggerKeyName) == nil
-                    && defaults.object(forKey: SettingsStore.voiceInputOrganizeEnabledKey) == nil)
+                    && defaults.object(forKey: SettingsStore.voiceInputOrganizeEnabledKey) == nil
+                    && defaults.object(forKey: SettingsStore.voiceInputAPIKeyName) == nil
+                    && defaults.object(forKey: SettingsStore.voiceInputBaseURLName) == nil)
             store.voiceInputEnabled = true
             store.voiceInputTriggerKey = .rightOption
             store.voiceInputOrganizeEnabled = true
+            store.voiceInputAPIKey = "sk-saved"
+            store.voiceInputBaseURL = "https://api.deepseek.com"
             let recreated = SettingsStore(defaults: defaults)
             check("Voice.Settings.roundTripEnabled", recreated.voiceInputEnabled)
             check("Voice.Settings.roundTripTrigger", recreated.voiceInputTriggerKey == .rightOption)
             check("Voice.Settings.roundTripOrganize", recreated.voiceInputOrganizeEnabled)
+            check("Voice.Settings.roundTripAPIKey", recreated.voiceInputAPIKey == "sk-saved")
+            check("Voice.Settings.roundTripBaseURL", recreated.voiceInputBaseURL == "https://api.deepseek.com")
+            check("Voice.Settings.storedPlaintext",
+                  defaults.string(forKey: SettingsStore.voiceInputAPIKeyName) == "sk-saved")
+        }
+        // 存量空白值读取为空且不写盘；提交空白即清除键。
+        do {
+            let suite = "voice-settings-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set("   ", forKey: SettingsStore.voiceInputAPIKeyName)
+            let store = SettingsStore(defaults: defaults)
+            check("Voice.Settings.blankStoredKeyReadsEmpty", store.voiceInputAPIKey.isEmpty)
+            store.voiceInputAPIKey = "  sk-x  "
+            check("Voice.Settings.keyTrimmedOnSave", store.voiceInputAPIKey == "sk-x")
+            check("Voice.Settings.keyStoredTrimmed",
+                  defaults.string(forKey: SettingsStore.voiceInputAPIKeyName) == "sk-x")
+            store.voiceInputAPIKey = "   "
+            check("Voice.Settings.keyRemovedOnClear",
+                  defaults.object(forKey: SettingsStore.voiceInputAPIKeyName) == nil
+                    && store.voiceInputAPIKey.isEmpty)
+            store.voiceInputBaseURL = "https://api.deepseek.com/"
+            check("Voice.Settings.baseTrimmedOnSave", store.voiceInputBaseURL == "https://api.deepseek.com/")
+            store.voiceInputBaseURL = ""
+            check("Voice.Settings.baseRemovedOnClear",
+                  defaults.object(forKey: SettingsStore.voiceInputBaseURLName) == nil
+                    && store.voiceInputBaseURL.isEmpty)
         }
         do {
             let suite = "voice-settings-\(UUID().uuidString)"
@@ -816,18 +868,18 @@ extension SelfCheck {
             check("Voice.Prefs.enableCredentialBlocked",
                   VoiceInputPreferencesModel.enableDecision(
                     permissions: both,
-                    credential: .unavailable("config.toml 缺少 [providers.DeepSeek]")
+                    credential: .unavailable("未配置独立 DeepSeek API Key")
                   ) == .block(
-                    reason: "config.toml 缺少 [providers.DeepSeek]",
+                    reason: "未配置独立 DeepSeek API Key",
                     requestMicrophone: false,
                     openAccessibilitySettings: false
                   ))
             check("Voice.Prefs.enableCombinedReason",
                   VoiceInputPreferencesModel.enableDecision(
                     permissions: micOnly,
-                    credential: .unavailable("config.toml 缺少 [providers.DeepSeek]")
+                    credential: .unavailable("未配置独立 DeepSeek API Key")
                   ) == .block(
-                    reason: "缺少辅助功能权限；config.toml 缺少 [providers.DeepSeek]",
+                    reason: "缺少辅助功能权限；未配置独立 DeepSeek API Key",
                     requestMicrophone: false,
                     openAccessibilitySettings: true
                   ))
