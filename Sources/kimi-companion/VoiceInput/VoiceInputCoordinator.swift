@@ -11,9 +11,10 @@ public protocol VoiceInputScheduling: AnyObject {
 }
 
 /// 录音器端口：采到的 16 kHz 单声道 16 位 PCM WAV 数据只在内存里。
+/// 启动 / 停止异步完成并回到主线程；取消按录音器内部控制队列顺序生效。
 public protocol VoiceAudioRecording: AnyObject {
-    func start() throws
-    func stop() -> Data?
+    func start(completion: @escaping (Result<Void, Error>) -> Void)
+    func stop(completion: @escaping (Data?) -> Void)
     func cancel()
 }
 
@@ -65,13 +66,18 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     private var restoreTask: VoiceInputCancellable?
     private var dismissTask: VoiceInputCancellable?
 
+    private var roundToken = 0
+    private var confirmElapsed = false
+    private var startOutcome: Result<Void, VoiceInputFailure>?
+    private var isFinishing = false
+
     public init(ports: Ports) {
         self.ports = ports
     }
 
     // MARK: - 触发事件
 
-    /// 触发键按下：立刻开始缓冲录音，满 200ms 且未按其他键才确认进入录音中。
+    /// 触发键按下：立刻开始计 200ms 缓冲并并行启动录音器，两者都就绪且未按其他键才确认进入录音中。
     /// 转写 / 整理 / 录音进行中忽略；结果展示的 1 秒内可按新的一轮。
     public func triggerDown() {
         guard ports.isEnabled() else { return }
@@ -99,15 +105,45 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
             beginFailure(.credentialUnavailable)
             return
         }
-        do {
-            try ports.recorder.start()
-        } catch {
-            beginFailure(.microphoneUnavailable)
-            return
-        }
+        roundToken += 1
+        let token = roundToken
+        isFinishing = false
+        confirmElapsed = false
+        startOutcome = nil
         phase = .buffering(startedAt: ports.now())
         confirmTask = ports.scheduler.after(Self.confirmDelay) { [weak self] in
-            self?.confirmRecording()
+            self?.confirmTimerFired(token: token)
+        }
+        ports.recorder.start { [weak self] result in
+            self?.recorderStartFinished(token: token, result: result)
+        }
+    }
+
+    private func confirmTimerFired(token: Int) {
+        guard token == roundToken, case .buffering = phase else { return }
+        confirmTask = nil
+        confirmElapsed = true
+        resolveBuffering()
+    }
+
+    private func recorderStartFinished(token: Int, result: Result<Void, Error>) {
+        guard token == roundToken, case .buffering = phase else { return }
+        switch result {
+        case .success:
+            startOutcome = .success(())
+        case .failure:
+            startOutcome = .failure(.microphoneUnavailable)
+        }
+        resolveBuffering()
+    }
+
+    private func resolveBuffering() {
+        guard case .buffering = phase, confirmElapsed, let startOutcome else { return }
+        switch startOutcome {
+        case .success:
+            confirmRecording()
+        case .failure(let failure):
+            beginFailure(failure)
         }
     }
 
@@ -135,6 +171,7 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         case .buffering:
             discardBuffering()
         case .recording:
+            guard !isFinishing else { return }
             confirmTask?.cancel()
             confirmTask = nil
             maxDurationTask?.cancel()
@@ -155,6 +192,8 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     private func discardBuffering() {
         confirmTask?.cancel()
         confirmTask = nil
+        confirmElapsed = false
+        startOutcome = nil
         ports.recorder.cancel()
         phase = .idle
     }
@@ -162,6 +201,8 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     private func confirmRecording() {
         guard case .buffering(let startedAt) = phase else { return }
         confirmTask = nil
+        confirmElapsed = false
+        startOutcome = nil
         phase = .recording(startedAt: startedAt)
         ports.playStartTone()
         if ports.isMuteOutputEnabled() {
@@ -178,14 +219,24 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     }
 
     private func finishRecording() {
-        guard case .recording = phase else { return }
+        guard case .recording = phase, !isFinishing else { return }
+        isFinishing = true
         maxDurationTask?.cancel()
         maxDurationTask = nil
         muteTask?.cancel()
         muteTask = nil
         ports.restoreOutput()
         ports.playEndTone()
-        guard let wav = ports.recorder.stop(), !wav.isEmpty else {
+        let token = roundToken
+        ports.recorder.stop { [weak self] wav in
+            self?.recorderStopFinished(token: token, wav: wav)
+        }
+    }
+
+    private func recorderStopFinished(token: Int, wav: Data?) {
+        guard token == roundToken, isFinishing, case .recording = phase else { return }
+        isFinishing = false
+        guard let wav, !wav.isEmpty else {
             beginFailure(.recordingFailed)
             return
         }

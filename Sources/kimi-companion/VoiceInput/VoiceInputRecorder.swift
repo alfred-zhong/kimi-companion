@@ -57,6 +57,9 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         }
     }
 
+    /// 所有控制操作（启动 / 停止 / 取消 / 设备变化重建）串行化在这一条队列上；
+    /// 渲染回调在 CoreAudio 线程只经 `lock` 访问共享状态。
+    private let controlQueue = DispatchQueue(label: "kimi-companion.voice-input.recorder")
     private let lock = NSLock()
     private var pcm = Data()
     private var captureToken = 0
@@ -85,14 +88,14 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &inputAddress,
-            DispatchQueue.main,
+            controlQueue,
             handler
         )
         var devicesAddress = Self.devicesAddress()
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &devicesAddress,
-            DispatchQueue.main,
+            controlQueue,
             handler
         )
     }
@@ -103,7 +106,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
-                DispatchQueue.main,
+                controlQueue,
                 listener
             )
             defaultInputListener = nil
@@ -113,7 +116,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
-                DispatchQueue.main,
+                controlQueue,
                 listener
             )
             devicesListener = nil
@@ -136,8 +139,21 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         )
     }
 
-    func start() throws {
-        cancel()
+    func start(completion: @escaping (Result<Void, Error>) -> Void) {
+        controlQueue.async {
+            let result: Result<Void, Error>
+            do {
+                try self.startLocked()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func startLocked() throws {
+        cancelLocked()
         installHardwareListeners()
         lock.withLock { pcm = Data() }
         do {
@@ -149,7 +165,14 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         running = true
     }
 
-    func stop() -> Data? {
+    func stop(completion: @escaping (Data?) -> Void) {
+        controlQueue.async {
+            let wav = self.stopLocked()
+            DispatchQueue.main.async { completion(wav) }
+        }
+    }
+
+    private func stopLocked() -> Data? {
         guard running else {
             removeHardwareListeners()
             return nil
@@ -167,6 +190,10 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
     }
 
     func cancel() {
+        controlQueue.async { self.cancelLocked() }
+    }
+
+    private func cancelLocked() {
         running = false
         teardownUnit()
         removeHardwareListeners()

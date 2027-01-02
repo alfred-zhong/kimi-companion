@@ -309,21 +309,152 @@ extension SelfCheck {
             check("Voice.Coord.credentialUnavailableAfterDismiss", h.coordinator.phase == .idle)
         }
 
-        // 录音器启动 / 停止失败。
+        // 并行初始化：初始化慢于 200ms 时保持静默缓冲，就绪后才确认录音。
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            let start = Date(timeIntervalSince1970: 3000)
+            h.now = start
+            h.coordinator.triggerDown()
+            check("Voice.Coord.slowStartBuffering", h.recorder.startCalls == 1 && h.recorder.started == 0)
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.slowStartWaitsReady",
+                  h.coordinator.phase == .buffering(startedAt: start) && h.startTones == 0
+                    && h.overlayLog.isEmpty && h.scheduler.pendingDelays.isEmpty)
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.slowStartConfirmsOnReady",
+                  h.coordinator.phase == .recording(startedAt: start) && h.startTones == 1
+                    && h.overlayLog.last! == VoiceOverlayState(stage: .recording, startedAt: start)
+                    && h.scheduler.pendingDelays == [VoiceAudio.startToneDuration, 120])
+        }
+
+        // 初始化先就绪、200ms 未到也不提前确认。
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            h.coordinator.triggerDown()
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.earlyStartStillWaitsConfirm",
+                  h.startTones == 0 && h.overlayLog.isEmpty && h.scheduler.pendingDelays == [0.2])
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.earlyStartConfirmsAt200ms",
+                  h.coordinator.phase == .recording(startedAt: h.now) && h.startTones == 1)
+        }
+
+        // 缓冲期内取消时仍在初始化：迟到的启动成功 / 失败一律静默丢弃。
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            h.coordinator.triggerDown()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.cancelDuringStartIdle", h.coordinator.phase == .idle && h.recorder.cancelled == 1)
+            h.recorder.resolveNextStart()
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.lateStartSuccessDiscarded",
+                  h.coordinator.phase == .idle && h.startTones == 0 && h.overlayLog.isEmpty
+                    && h.scheduler.pendingDelays.isEmpty)
+        }
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            h.recorder.startError = VoiceRecorderErrorStub.denied
+            h.coordinator.triggerDown()
+            h.coordinator.otherKeyDown()
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.lateStartFailureAfterComboSilent",
+                  h.coordinator.phase == .idle && h.overlayLog.isEmpty && h.startTones == 0)
+        }
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            h.coordinator.triggerDown()
+            h.coordinator.escape()
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.lateStartSuccessAfterEscapeSilent",
+                  h.coordinator.phase == .idle && h.startTones == 0 && h.overlayLog.isEmpty)
+        }
+
+        // 取消后立刻开始新一轮：旧轮迟到的结果不影响新轮。
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStart = false
+            h.coordinator.triggerDown()
+            h.coordinator.triggerUp()
+            h.now = Date(timeIntervalSince1970: 5000)
+            h.coordinator.triggerDown()
+            check("Voice.Coord.newRoundWhileOldStartPending", h.recorder.startCalls == 2)
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.oldRoundResultIgnored",
+                  h.coordinator.phase == .buffering(startedAt: h.now)
+                    && h.startTones == 0 && h.overlayLog.isEmpty)
+            h.recorder.resolveNextStart()
+            check("Voice.Coord.newRoundStartReady",
+                  h.coordinator.phase == .buffering(startedAt: h.now) && h.startTones == 0)
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.newRoundConfirms",
+                  h.coordinator.phase == .recording(startedAt: h.now) && h.startTones == 1)
+        }
+
+        // 录音器启动失败：缓冲期内先记下，满 200ms 仍未被取消才报失败；提前取消则静默。
         do {
             let h = VoiceHarness()
             h.recorder.startError = VoiceRecorderErrorStub.denied
             h.coordinator.triggerDown()
-            check("Voice.Coord.recorderStartFailure",
+            check("Voice.Coord.startFailureWaitsConfirm",
+                  h.coordinator.phase != .failed(.microphoneUnavailable)
+                    && h.overlayLog.isEmpty && h.startTones == 0)
+            h.coordinator.triggerUp()
+            check("Voice.Coord.startFailureCancelledBeforeConfirmSilent",
+                  h.coordinator.phase == .idle && h.overlayLog.isEmpty)
+        }
+        do {
+            let h = VoiceHarness()
+            h.recorder.startError = VoiceRecorderErrorStub.denied
+            h.coordinator.triggerDown()
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.recorderStartFailureAtConfirm",
                   h.coordinator.phase == .failed(.microphoneUnavailable)
                     && h.startTones == 0 && h.overlayLog.last! != nil)
+        }
+
+        // 异步停止：等待 WAV 期间忽略重复松开与 Esc，WAV 到达后照常转写。
+        do {
+            let h = VoiceHarness()
+            h.autoTranscribe = .success("异步停止")
+            h.recorder.autoCompleteStop = false
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.asyncStopWaiting",
+                  h.endTones == 1 && h.recorder.stopped == 1
+                    && h.coordinator.phase == .recording(startedAt: h.now)
+                    && h.transcribeCalls.isEmpty)
+            h.coordinator.triggerUp()
+            h.coordinator.escape()
+            check("Voice.Coord.asyncStopIgnoresRepeats",
+                  h.recorder.stopped == 1 && h.recorder.cancelled == 0
+                    && h.coordinator.phase == .recording(startedAt: h.now) && h.restoreCalls == 1)
+            h.recorder.resolveNextStop()
+            check("Voice.Coord.asyncStopCompletesTranscribe",
+                  h.transcribeCalls == [Data([1, 2, 3])] && h.inserted == ["异步停止"]
+                    && h.coordinator.phase == .inserted)
+        }
+        do {
+            let h = VoiceHarness()
+            h.recorder.autoCompleteStop = false
+            h.recorder.wav = nil
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            h.recorder.resolveNextStop()
+            check("Voice.Coord.recorderStopFailure",
+                  h.coordinator.phase == .failed(.recordingFailed)
+                    && h.transcribeCalls.isEmpty && h.inserted.isEmpty)
         }
         do {
             let h = VoiceHarness()
             h.recorder.wav = nil
             h.pressAndConfirm()
             h.coordinator.triggerUp()
-            check("Voice.Coord.recorderStopFailure",
+            check("Voice.Coord.recorderStopSyncFailure",
                   h.coordinator.phase == .failed(.recordingFailed)
                     && h.transcribeCalls.isEmpty && h.inserted.isEmpty)
         }
@@ -1095,18 +1226,50 @@ final class FakeVoiceScheduler: VoiceInputScheduling {
 final class FakeVoiceRecorder: VoiceAudioRecording {
     var startError: Error?
     var wav: Data? = Data([1, 2, 3])
+    var autoCompleteStart = true
+    var autoCompleteStop = true
+    private(set) var startCalls = 0
     private(set) var started = 0
     private(set) var stopped = 0
     private(set) var cancelled = 0
+    private var pendingStarts: [(Result<Void, Error>) -> Void] = []
+    private var pendingStops: [(Data?) -> Void] = []
 
-    func start() throws {
-        if let startError { throw startError }
-        started += 1
+    func start(completion: @escaping (Result<Void, Error>) -> Void) {
+        startCalls += 1
+        if autoCompleteStart {
+            finishStart(completion)
+        } else {
+            pendingStarts.append(completion)
+        }
     }
 
-    func stop() -> Data? {
+    private func finishStart(_ completion: (Result<Void, Error>) -> Void) {
+        if let startError {
+            completion(.failure(startError))
+        } else {
+            started += 1
+            completion(.success(()))
+        }
+    }
+
+    func resolveNextStart() {
+        guard !pendingStarts.isEmpty else { return }
+        finishStart(pendingStarts.removeFirst())
+    }
+
+    func stop(completion: @escaping (Data?) -> Void) {
         stopped += 1
-        return wav
+        if autoCompleteStop {
+            completion(wav)
+        } else {
+            pendingStops.append(completion)
+        }
+    }
+
+    func resolveNextStop() {
+        guard !pendingStops.isEmpty else { return }
+        pendingStops.removeFirst()(wav)
     }
 
     func cancel() {
