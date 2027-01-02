@@ -423,6 +423,17 @@ extension SelfCheck {
         check("Archive.reload.picksUpExternalWrite",
               archive.reload() && archive.entries[todayKey]?.outputTokens == 999)
 
+        // 同一自然日连续 tick：复用的可见窗口不会把窗口外新增日期带进来，跨日立即刷新。
+        let nextDay = shanghai(2026, 12, 29, 12, 0)
+        let cachedBefore = archive.recordToday(TokenStats(outputTokens: 999), now: monday)
+        check("Archive.visibleWindow.sameDayNoChange", !cachedBefore)
+        let nextDayRecorded = archive.recordToday(
+            TokenStats(outputTokens: 7),
+            now: nextDay
+        )
+        check("Archive.visibleWindow.nextDayRecords", nextDayRecorded
+            && archive.entries["2026-12-29"]?.outputTokens == 7)
+
     }
 }
 

@@ -110,28 +110,3 @@ public enum VoiceOverlayPresentation {
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }
-
-/// 菜单栏图标状态：idle 时恢复常规图标，录音中 / 处理中换成对应状态图标。
-public enum VoiceMenuBarState: Equatable, Sendable {
-    case idle
-    case recording
-    case processing
-}
-
-public enum VoiceMenuBarPresentation {
-    public static func state(for stage: VoiceInputStage?) -> VoiceMenuBarState {
-        switch stage {
-        case .none: return .idle
-        case .some(.recording): return .recording
-        case .some(.transcribing), .some(.organizing), .some(.inserted), .some(.failed): return .processing
-        }
-    }
-
-    public static func symbolName(for state: VoiceMenuBarState) -> String? {
-        switch state {
-        case .idle: return nil
-        case .recording: return "mic.fill"
-        case .processing: return "waveform"
-        }
-    }
-}

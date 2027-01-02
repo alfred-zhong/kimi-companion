@@ -67,7 +67,15 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var devicesListener: AudioObjectPropertyListenerBlock?
 
-    init() {
+    init() {}
+
+    deinit {
+        removeHardwareListeners()
+    }
+
+    /// 系统输入设备监听只在录音期间装；没有实际录音时系统设备变化不唤醒本进程。
+    private func installHardwareListeners() {
+        guard defaultInputListener == nil, devicesListener == nil else { return }
         let handler: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.handleHardwareChanged()
         }
@@ -89,25 +97,26 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         )
     }
 
-    deinit {
-        cancel()
-        if let defaultInputListener {
+    private func removeHardwareListeners() {
+        if let listener = defaultInputListener {
             var address = Self.defaultInputAddress()
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
                 DispatchQueue.main,
-                defaultInputListener
+                listener
             )
+            defaultInputListener = nil
         }
-        if let devicesListener {
+        if let listener = devicesListener {
             var address = Self.devicesAddress()
             AudioObjectRemovePropertyListenerBlock(
                 AudioObjectID(kAudioObjectSystemObject),
                 &address,
                 DispatchQueue.main,
-                devicesListener
+                listener
             )
+            devicesListener = nil
         }
     }
 
@@ -129,15 +138,25 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
 
     func start() throws {
         cancel()
+        installHardwareListeners()
         lock.withLock { pcm = Data() }
-        try beginCapture()
+        do {
+            try beginCapture()
+        } catch {
+            removeHardwareListeners()
+            throw error
+        }
         running = true
     }
 
     func stop() -> Data? {
-        guard running else { return nil }
+        guard running else {
+            removeHardwareListeners()
+            return nil
+        }
         running = false
         teardownUnit()
+        removeHardwareListeners()
         let snapshot: Data = lock.withLock {
             let data = pcm
             pcm = Data()
@@ -150,6 +169,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
     func cancel() {
         running = false
         teardownUnit()
+        removeHardwareListeners()
         lock.withLock {
             pcm = Data()
         }

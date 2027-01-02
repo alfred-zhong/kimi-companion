@@ -10,7 +10,7 @@ extension SelfCheck {
             let h = VoiceHarness()
             h.coordinator.triggerDown()
             check("Voice.Coord.tapStartsBuffering", h.recorder.started == 1)
-            check("Voice.Coord.tapBufferingNoOverlay", h.overlayLog.isEmpty && h.menuBarLog.isEmpty)
+            check("Voice.Coord.tapBufferingNoOverlay", h.overlayLog.isEmpty)
             check("Voice.Coord.confirmDelay", h.scheduler.pendingDelays == [0.2])
             h.coordinator.triggerUp()
             check("Voice.Coord.tapCancelsRecorder", h.recorder.cancelled == 1)
@@ -45,7 +45,6 @@ extension SelfCheck {
             check("Voice.Coord.confirmStartTone", h.startTones == 1 && h.endTones == 0)
             check("Voice.Coord.confirmOverlay",
                   h.overlayLog.last! == VoiceOverlayState(stage: .recording, startedAt: start))
-            check("Voice.Coord.confirmMenuBar", h.menuBarLog.last == .recording)
             check("Voice.Coord.confirmMaxDuration", h.scheduler.pendingDelays == [120])
         }
 
@@ -65,13 +64,11 @@ extension SelfCheck {
             check("Voice.Coord.releasePhaseInserted", h.coordinator.phase == .inserted)
             check("Voice.Coord.restoreDelay", h.scheduler.pendingDelays == [0.15, 1.0])
             check("Voice.Coord.restoreNotYet", h.restoredClipboard == 0)
-            check("Voice.Coord.releaseMenuBarProcessing", h.menuBarLog.last == .processing)
             h.fireRestore()
             check("Voice.Coord.clipboardRestored", h.restoredClipboard == 1)
             h.fireDismiss()
             check("Voice.Coord.afterDismissIdle", h.coordinator.phase == .idle)
             check("Voice.Coord.afterDismissOverlayHidden", h.overlayLog.last! == nil)
-            check("Voice.Coord.afterDismissMenuBarIdle", h.menuBarLog.last == .idle)
         }
 
         // 整理开启：转写后进入整理中，上屏整理结果；整理失败或空结果回退原文。
@@ -208,7 +205,6 @@ extension SelfCheck {
                   h.recorder.cancelled == 1 && h.endTones == 0 && h.transcribeCalls.isEmpty
                     && h.inserted.isEmpty && h.coordinator.phase == .idle)
             check("Voice.Coord.escapeHidesOverlay", h.overlayLog.last! == nil)
-            check("Voice.Coord.escapeMenuBarIdle", h.menuBarLog.last == .idle)
             check("Voice.Coord.escapeTimerCancelled", h.scheduler.pendingDelays.isEmpty)
         }
         do {
@@ -858,19 +854,6 @@ extension SelfCheck {
             check("Voice.Overlay.timerNegative", VoiceOverlayPresentation.timerText(elapsed: -3) == "0:00")
             check("Voice.Overlay.timerCapped", VoiceOverlayPresentation.timerText(elapsed: 500) == "2:00")
         }
-
-        // 菜单栏图标状态映射。
-        do {
-            check("Voice.MenuBar.idle", VoiceMenuBarPresentation.state(for: nil) == .idle)
-            check("Voice.MenuBar.recording", VoiceMenuBarPresentation.state(for: .recording) == .recording)
-            check("Voice.MenuBar.transcribing", VoiceMenuBarPresentation.state(for: .transcribing) == .processing)
-            check("Voice.MenuBar.organizing", VoiceMenuBarPresentation.state(for: .organizing) == .processing)
-            check("Voice.MenuBar.inserted", VoiceMenuBarPresentation.state(for: .inserted) == .processing)
-            check("Voice.MenuBar.failed", VoiceMenuBarPresentation.state(for: .failed(.timeout)) == .processing)
-            check("Voice.MenuBar.idleSymbol", VoiceMenuBarPresentation.symbolName(for: .idle) == nil)
-            check("Voice.MenuBar.recordingSymbol", VoiceMenuBarPresentation.symbolName(for: .recording) == "mic.fill")
-            check("Voice.MenuBar.processingSymbol", VoiceMenuBarPresentation.symbolName(for: .processing) == "waveform")
-        }
     }
 
     // MARK: - 语音输入（ADR-0024）：录音设备选择 seam
@@ -1082,7 +1065,6 @@ final class VoiceHarness {
     let recorder = FakeVoiceRecorder()
     let scheduler = FakeVoiceScheduler()
     var overlayLog: [VoiceOverlayState?] = []
-    var menuBarLog: [VoiceMenuBarState] = []
     var inserted: [String] = []
     var startTones = 0
     var endTones = 0
@@ -1126,7 +1108,6 @@ final class VoiceHarness {
             playStartTone: { [weak self] in self?.startTones += 1 },
             playEndTone: { [weak self] in self?.endTones += 1 },
             overlay: { [weak self] state in self?.overlayLog.append(state) },
-            menuBar: { [weak self] state in self?.menuBarLog.append(state) },
             permissions: { [weak self] in
                 self?.permissions
                     ?? VoiceInputPermissionSnapshot(microphoneGranted: true, accessibilityGranted: true)

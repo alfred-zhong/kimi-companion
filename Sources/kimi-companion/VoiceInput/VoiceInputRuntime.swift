@@ -76,7 +76,6 @@ final class VoiceInputRuntime {
     private let organizeClient = VoiceOrganizeClient()
     private var listener: VoiceInputTriggerListener?
     private var activationObserver: NSObjectProtocol?
-    private var menuBarStateHandler: ((VoiceMenuBarState) -> Void)?
     private(set) var coordinator: VoiceInputCoordinator!
 
     init(settings: SettingsStore, configSource: KimiConfigSource) {
@@ -113,9 +112,6 @@ final class VoiceInputRuntime {
             },
             overlay: { [weak self] state in
                 self?.overlay.show(state)
-            },
-            menuBar: { [weak self] state in
-                self?.menuBarStateHandler?(state)
             },
             permissions: { [permissions] in permissions.snapshot() },
             credentialAvailability: { [configSource] in
@@ -154,7 +150,7 @@ final class VoiceInputRuntime {
         }
     }
 
-    /// 启动触发监听并刷新一次权限 / 凭据状态（在状态栏创建之后调用）。
+    /// 启动语音输入运行时：持久化开关为启用才安装触发监听；否则只刷新权限状态。
     func start() {
         guard listener == nil else { return }
         let coordinator = self.coordinator!
@@ -165,8 +161,10 @@ final class VoiceInputRuntime {
             onOtherKey: { coordinator.otherKeyDown() },
             onEscape: { coordinator.escape() }
         )
-        triggerListener.start()
         listener = triggerListener
+        if settings.voiceInputEnabled {
+            triggerListener.start()
+        }
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -175,13 +173,6 @@ final class VoiceInputRuntime {
             self?.refreshState()
         }
         refreshState()
-    }
-
-    func attachStatusBar(_ bar: StatusBarController) {
-        menuBarStateHandler = { [weak bar] state in
-            bar?.setVoiceInputState(state)
-        }
-        bar.setVoiceInputState(.idle)
     }
 
     // MARK: - 偏好 section 的动作
@@ -211,16 +202,19 @@ final class VoiceInputRuntime {
             if settings.voiceInputEnabled {
                 settings.voiceInputEnabled = false
             }
+            listener?.stop()
             refreshState()
             return
         }
         switch updatePermissionState() {
         case .allow:
             settings.voiceInputEnabled = true
+            listener?.start()
         case .block(_, let requestMicrophone, let openAccessibility):
             if settings.voiceInputEnabled {
                 settings.voiceInputEnabled = false
             }
+            listener?.stop()
             if requestMicrophone {
                 permissions.requestMicrophoneAccess { [weak self] _ in
                     self?.refreshState()

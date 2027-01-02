@@ -9,20 +9,23 @@ enum HeatmapPalette {
         return table[level]
     }
 
-    static func color(level: Int) -> Color {
+    private static let levelColors: [Color] = (0...4).map { level in
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             return nsColor(level: level, dark: isDark)
         })
     }
 
-    /// 悬停气泡底色：浅色模式深灰 `#323232`，深色模式稍亮 `#3C3C3F`，保持 GitHub 深色气泡观感。
-    static var tooltipBackground: Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return isDark ? rgb(60, 60, 63) : rgb(50, 50, 50)
-        })
+    static func color(level: Int) -> Color {
+        guard levelColors.indices.contains(level) else { return levelColors[0] }
+        return levelColors[level]
     }
+
+    /// 悬停气泡底色：浅色模式深灰 `#323232`，深色模式稍亮 `#3C3C3F`，保持 GitHub 深色气泡观感。
+    static let tooltipBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark ? rgb(60, 60, 63) : rgb(50, 50, 50)
+    })
 
     private static func rgb(_ r: Int, _ g: Int, _ b: Int) -> NSColor {
         NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1)
@@ -54,6 +57,7 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
     private let archive: DailyUsageArchive
     private let coordinator: UsageHeatmapCoordinator
     private let hover = HeatmapHoverState()
+    private let snapshotCache = HeatmapSnapshotCache()
 
     public init(archive: DailyUsageArchive, coordinator: UsageHeatmapCoordinator) {
         self.archive = archive
@@ -73,7 +77,8 @@ public final class UsageHeatmapWindowController: NSObject, NSWindowDelegate {
             archive: archive,
             coordinator: coordinator,
             clock: HeatmapClock(),
-            hover: hover
+            hover: hover,
+            snapshotCache: snapshotCache
         )
         let host = NSHostingController(rootView: view)
         let w = NSWindow(
@@ -146,27 +151,103 @@ private final class HeatmapClock: ObservableObject {
 /// 网格与柱状图共用这一份状态、同时只出一个气泡（进入一边即清掉另一边）。
 /// 用 `ObservableObject` 承载（视图不得用 `@State` 等宏展开属性），坐标由
 /// `onContinuousHover` 即时回传，不经过系统 tooltip 的延迟。
-private final class HeatmapHoverState: ObservableObject {
+/// 悬停高亮：只承载当前命中的格子 / 月份 key；网格与柱状图只观察它，
+/// 指针移动但命中键不变时不会触发 371 格重绘。
+private final class HeatmapHoverSelection: ObservableObject {
     @Published private(set) var hoveredKey: String?
     @Published private(set) var hoveredMonthKey: String?
-    @Published private(set) var pointer: CGPoint?
 
-    func hoverDay(_ key: String?, pointer: CGPoint) {
-        if hoveredKey != key { hoveredKey = key }
-        if self.pointer != pointer { self.pointer = pointer }
+    func hoverDay(_ key: String?) {
         if key != nil, hoveredMonthKey != nil { hoveredMonthKey = nil }
+        if hoveredKey != key { hoveredKey = key }
     }
 
-    func hoverMonth(_ monthKey: String?, pointer: CGPoint) {
-        if hoveredMonthKey != monthKey { hoveredMonthKey = monthKey }
-        if self.pointer != pointer { self.pointer = pointer }
+    func hoverMonth(_ monthKey: String?) {
         if monthKey != nil, hoveredKey != nil { hoveredKey = nil }
+        if hoveredMonthKey != monthKey { hoveredMonthKey = monthKey }
     }
 
     func clear() {
         if hoveredKey != nil { hoveredKey = nil }
         if hoveredMonthKey != nil { hoveredMonthKey = nil }
+    }
+}
+
+/// 悬停状态：命中 key（交给网格 / 柱状图做描边）+ 指针在窗口内容坐标系里的位置。
+/// 指针每移动一次只发布 `pointer`，让气泡连续跟随；不带动网格重绘。
+private final class HeatmapHoverState: ObservableObject {
+    let selection = HeatmapHoverSelection()
+    @Published private(set) var pointer: CGPoint?
+
+    func hoverDay(_ key: String?, pointer: CGPoint) {
+        selection.hoverDay(key)
+        let next = key != nil ? pointer : nil
+        if self.pointer != next { self.pointer = next }
+    }
+
+    func hoverMonth(_ monthKey: String?, pointer: CGPoint) {
+        selection.hoverMonth(monthKey)
+        let next = monthKey != nil ? pointer : nil
+        if self.pointer != next { self.pointer = next }
+    }
+
+    func clear() {
+        selection.clear()
         if pointer != nil { pointer = nil }
+    }
+}
+
+private final class HeatmapSnapshotCache {
+    private var entries: [String: TokenStats]?
+    private var dayKey: String?
+    private var snapshot: UsageHeatmapModel.Snapshot?
+
+    func snapshot(entries newEntries: [String: TokenStats], now: Date) -> UsageHeatmapModel.Snapshot {
+        let newDayKey = UsageHeatmapModel.dayKey(now)
+        if entries == newEntries, dayKey == newDayKey, let snapshot {
+            return snapshot
+        }
+        let rendered = UsageHeatmapModel.render(entries: newEntries, now: now)
+        entries = newEntries
+        dayKey = newDayKey
+        snapshot = rendered
+        return rendered
+    }
+}
+
+/// 悬停气泡只观察指针与命中键，不牵动顶层快照 / 网格重绘。
+private struct HeatmapHoverOverlay: View {
+    @ObservedObject var hover: HeatmapHoverState
+    @ObservedObject var selection: HeatmapHoverSelection
+    let snapshot: UsageHeatmapModel.Snapshot
+    let entries: [String: TokenStats]
+    let containerSize: CGSize
+
+    var body: some View {
+        if let (text, pointer) = tooltip {
+            HeatmapTooltipView(text: text)
+                .positionedTooltip(
+                    at: UsageHeatmapModel.tooltipOrigin(
+                        pointer: pointer,
+                        tooltipSize: HeatmapMetrics.tooltipSize,
+                        containerSize: containerSize
+                    ),
+                    in: HeatmapMetrics.tooltipSize
+                )
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var tooltip: (String, CGPoint)? {
+        guard let pointer = hover.pointer else { return nil }
+        if let key = selection.hoveredKey {
+            return (UsageHeatmapModel.tooltip(dayKey: key, stats: entries[key]), pointer)
+        }
+        if let monthKey = selection.hoveredMonthKey,
+           let bar = snapshot.monthBars.first(where: { $0.monthKey == monthKey }) {
+            return (UsageHeatmapModel.monthTooltip(monthKey: monthKey, stats: bar.stats), pointer)
+        }
+        return nil
     }
 }
 
@@ -184,10 +265,11 @@ private struct UsageHeatmapView: View {
     @ObservedObject var archive: DailyUsageArchive
     @ObservedObject var coordinator: UsageHeatmapCoordinator
     @ObservedObject var clock: HeatmapClock
-    @ObservedObject var hover: HeatmapHoverState
+    let hover: HeatmapHoverState
+    let snapshotCache: HeatmapSnapshotCache
 
     var body: some View {
-        let snapshot = UsageHeatmapModel.render(entries: archive.entries, now: clock.now)
+        let snapshot = snapshotCache.snapshot(entries: archive.entries, now: clock.now)
         GeometryReader { proxy in
             ZStack(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -219,7 +301,7 @@ private struct UsageHeatmapView: View {
                         HStack(alignment: .top, spacing: 6) {
                             WeekdayLabelsColumn(labels: snapshot.weekdayLabels)
                                 .frame(width: HeatmapMetrics.rowLabelWidth)
-                            HeatmapGrid(cells: snapshot.cells, hover: hover)
+                            HeatmapGrid(cells: snapshot.cells, hover: hover, selection: hover.selection)
                         }
                         HStack(spacing: 6) {
                             Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
@@ -231,7 +313,7 @@ private struct UsageHeatmapView: View {
                         }
                         HStack(alignment: .top, spacing: 6) {
                             Color.clear.frame(width: HeatmapMetrics.rowLabelWidth, height: 1)
-                            MonthBarChart(bars: snapshot.monthBars, hover: hover)
+                            MonthBarChart(bars: snapshot.monthBars, hover: hover, selection: hover.selection)
                         }
                         .padding(.top, 16)
                     }
@@ -239,18 +321,13 @@ private struct UsageHeatmapView: View {
                 }
                 .padding(20)
 
-                if let (text, pointer) = hoveredTooltip(snapshot: snapshot, entries: archive.entries) {
-                    HeatmapTooltipView(text: text)
-                        .positionedTooltip(
-                            at: UsageHeatmapModel.tooltipOrigin(
-                                pointer: pointer,
-                                tooltipSize: HeatmapMetrics.tooltipSize,
-                                containerSize: proxy.size
-                            ),
-                            in: HeatmapMetrics.tooltipSize
-                        )
-                        .allowsHitTesting(false)
-                }
+                HeatmapHoverOverlay(
+                    hover: hover,
+                    selection: hover.selection,
+                    snapshot: snapshot,
+                    entries: archive.entries,
+                    containerSize: proxy.size
+                )
             }
             .coordinateSpace(name: HeatmapSpace.content)
             .frame(
@@ -266,21 +343,6 @@ private struct UsageHeatmapView: View {
             maxHeight: .infinity,
             alignment: .topLeading
         )
-    }
-
-    private func hoveredTooltip(
-        snapshot: UsageHeatmapModel.Snapshot,
-        entries: [String: TokenStats]
-    ) -> (String, CGPoint)? {
-        guard let pointer = hover.pointer else { return nil }
-        if let key = hover.hoveredKey {
-            return (UsageHeatmapModel.tooltip(dayKey: key, stats: entries[key]), pointer)
-        }
-        if let monthKey = hover.hoveredMonthKey,
-           let bar = snapshot.monthBars.first(where: { $0.monthKey == monthKey }) {
-            return (UsageHeatmapModel.monthTooltip(monthKey: monthKey, stats: bar.stats), pointer)
-        }
-        return nil
     }
 }
 
@@ -327,7 +389,8 @@ private struct WeekdayLabelsColumn: View {
 
 private struct HeatmapGrid: View {
     let cells: [UsageHeatmapModel.HeatmapCell]
-    @ObservedObject var hover: HeatmapHoverState
+    let hover: HeatmapHoverState
+    @ObservedObject var selection: HeatmapHoverSelection
 
     var body: some View {
         GeometryReader { proxy in
@@ -369,7 +432,7 @@ private struct HeatmapGrid: View {
                     .fill(HeatmapPalette.color(level: cell.level))
                     .frame(width: HeatmapMetrics.cellSize, height: HeatmapMetrics.cellSize)
                     .overlay {
-                        if hover.hoveredKey == cell.key {
+                        if selection.hoveredKey == cell.key {
                             RoundedRectangle(cornerRadius: 2)
                                 .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1)
                         }
@@ -386,7 +449,8 @@ private struct HeatmapGrid: View {
 /// 整条月列带为悬停命中区，命中时柱体描边并显示月份明细气泡；合计为 0 的月不画柱、不命中。
 private struct MonthBarChart: View {
     let bars: [UsageHeatmapModel.MonthBar]
-    @ObservedObject var hover: HeatmapHoverState
+    let hover: HeatmapHoverState
+    @ObservedObject var selection: HeatmapHoverSelection
 
     private var maxValue: Int {
         bars.map(\.stats.realConsumptionTokens).max() ?? 0
@@ -438,7 +502,7 @@ private struct MonthBarChart: View {
                 .fill(HeatmapPalette.color(level: 4).opacity(bar.isCurrentMonth ? 0.5 : 1))
                 .frame(width: width, height: height)
                 .overlay {
-                    if hover.hoveredMonthKey == bar.monthKey {
+                    if selection.hoveredMonthKey == bar.monthKey {
                         RoundedRectangle(cornerRadius: 2)
                             .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1)
                     }

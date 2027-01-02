@@ -324,6 +324,14 @@ public struct ProviderBalanceState: Equatable, Sendable {
         }
         return ProviderBalanceState(provider: provider, result: nil, failure: incoming.failure, isStale: false, capturedAt: nil)
     }
+
+    /// 展示相等性：`capturedAt` 只是观测时间元数据，不应让每个 tick 的「值没变」守卫失效。
+    public static func == (lhs: ProviderBalanceState, rhs: ProviderBalanceState) -> Bool {
+        lhs.provider == rhs.provider &&
+            lhs.result == rhs.result &&
+            lhs.failure == rhs.failure &&
+            lhs.isStale == rhs.isStale
+    }
 }
 
 // MARK: - Token Usage
@@ -458,6 +466,12 @@ public struct DailyUsageSnapshot: Sendable, Equatable {
         self.today = today
         self.recentPerformance = recentPerformance
         self.capturedAt = capturedAt
+    }
+
+    /// 展示相等性：`capturedAt` 只是观测时间元数据，不应让每个 tick 的「值没变」守卫失效。
+    public static func == (lhs: DailyUsageSnapshot, rhs: DailyUsageSnapshot) -> Bool {
+        lhs.today == rhs.today &&
+            lhs.recentPerformance == rhs.recentPerformance
     }
 }
 

@@ -40,7 +40,6 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         public var playStartTone: () -> Void
         public var playEndTone: () -> Void
         public var overlay: (VoiceOverlayState?) -> Void
-        public var menuBar: (VoiceMenuBarState) -> Void
         public var permissions: () -> VoiceInputPermissionSnapshot
         public var credentialAvailability: () -> VoiceCredentialAvailability
         public var isEnabled: () -> Bool
@@ -294,8 +293,6 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     }
 
     private func publish() {
-        let overlay = overlayState
-        ports.overlay(overlay)
-        ports.menuBar(VoiceMenuBarPresentation.state(for: overlay?.stage))
+        ports.overlay(overlayState)
     }
 }

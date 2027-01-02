@@ -109,7 +109,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let guard_ = SleepGuard(state: state)
         self.sleepGuard = guard_
 
-        // 语音输入：触发监听、录音器、上屏器、录音浮层与协调者；菜单栏图标状态稍后接入。
+        // 语音输入：触发监听、录音器、上屏器、录音浮层与协调者。
         let voiceRuntime = VoiceInputRuntime(settings: settings, configSource: configSource)
         self.voiceInputRuntime = voiceRuntime
 
@@ -187,7 +187,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsCtrl.attachStatusBar(bar)
         self.statusBar = bar
-        voiceRuntime.attachStatusBar(bar)
         voiceRuntime.start()
         if let startupProxyAlert {
             MainActor.assumeIsolated {

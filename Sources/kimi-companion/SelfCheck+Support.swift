@@ -70,16 +70,6 @@ struct MapCredentialSource: CredentialSource {
     }
 }
 
-// 固定响应的 fake HTTP（可选回传 statusCode 以模拟 401）。
-struct FixedHTTP: HTTPClient {
-    let body: String
-    var statusCode: Int = 200
-    func get(url: URL, headers: [String: String], timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse) {
-        let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil)!
-        return (Data(body.utf8), resp)
-    }
-}
-
 // 记录请求的 fake HTTP：用于断言 URL 归一化与 Authorization 头。
 final class RecordingHTTP: HTTPClient, @unchecked Sendable {
     var calls = 0

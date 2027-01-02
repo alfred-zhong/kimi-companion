@@ -494,6 +494,47 @@ extension SelfCheck {
             check("Proxy.Client.forwardedSession", value?.sentSession == "sess-1")
             check("Proxy.Client.method", value?.sentMethod == "POST")
             check("Proxy.Client.url", value?.sentURL == "https://mock.example/provider/v1/responses")
+
+            // 增量 HTTP/1.1 解码器：头和正文跨分片仍等价于整段解析，chunked 也保持逐字节边界。
+            let splitHead = "POST /provider/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n"
+            var decoder = ProxyHTTPRequestDecoder()
+            var splitResult: ProxyHTTPParseResult?
+            for chunk in [Data(splitHead.utf8), Data("{\"prompt\":".utf8), Data("1}".utf8)] {
+                splitResult = decoder.append(chunk)
+            }
+            if case .complete(let request) = splitResult {
+                check("Proxy.Parser.incrementalBody", request.body == Data("{\"prompt\":1}".utf8))
+                check("Proxy.Parser.incrementalTarget", request.target == "/provider/v1/responses")
+            } else {
+                check("Proxy.Parser.incrementalComplete", false)
+            }
+
+            let chunked = "POST /provider/v1/responses HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+            var chunkDecoder = ProxyHTTPRequestDecoder()
+            var chunkedResult: ProxyHTTPParseResult?
+            for byte in chunked.utf8 {
+                chunkedResult = chunkDecoder.append(Data([byte]))
+            }
+            if case .complete(let request) = chunkedResult {
+                check("Proxy.Parser.chunkedBody", request.body == Data("hello world".utf8))
+            } else {
+                check("Proxy.Parser.chunkedComplete", false)
+            }
+
+            // 共享回环代理模块：两个 server 启动器共用同一套失败语义与端口占用检查。
+            let shared = try? CommandCodeProxyServer(
+                port: 0,
+                upstreamBaseURL: "https://upstream.test/provider/v1",
+                upstreamClient: nil
+            )
+            let sharedPort = shared?.start(timeout: 2).value
+            check("Proxy.Loopback.starts", sharedPort != nil)
+            if let sharedPort {
+                let occupant = WebToolsProxyServer(port: sharedPort)
+                check("Proxy.Loopback.portBusy", occupant.start(timeout: 1).value == nil)
+                occupant.stop()
+            }
+            shared?.stop()
         }
 
     }

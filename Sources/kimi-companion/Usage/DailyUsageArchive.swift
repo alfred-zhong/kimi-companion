@@ -15,6 +15,8 @@ public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
     @Published public private(set) var entries: [String: TokenStats]
 
     private let defaults: UserDefaults
+    /// 可见窗口只随本机自然日变化；同一日内复用同一份键集合，避免每次 tick 重算 371 天。
+    private var visibleCache: (dayKey: String, keys: Set<String>)?
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -66,7 +68,25 @@ public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
     /// 返回是否发生内容变化；内容未变时不写盘、不发布通知（但损坏载荷在读取时已清掉）。
     @discardableResult
     public func merge(_ incoming: [String: TokenStats], now: Date) -> Bool {
-        let visible = Set(UsageHeatmapModel.visibleKeys(now: now))
+        let visible = visibleKeys(for: now)
+        // Fast path：存档已在窗口内且新增只是逐字段不增大时，直接跳过整份字典重建与日期窗口运算。
+        if entries.allSatisfy({ visible.contains($0.key) }) {
+            var updated = entries
+            var changed = false
+            for (key, stats) in incoming where visible.contains(key) && !stats.isEmpty {
+                let previous = updated[key] ?? TokenStats()
+                let merged = Self.maxMerge(previous, stats)
+                if merged != previous {
+                    updated[key] = merged
+                    changed = true
+                }
+            }
+            guard changed else { return false }
+            entries = updated
+            persist(updated)
+            return true
+        }
+
         var merged: [String: TokenStats] = [:]
         for (key, stats) in entries where visible.contains(key) && !stats.isEmpty {
             merged[key] = stats
@@ -78,6 +98,16 @@ public final class DailyUsageArchive: ObservableObject, @unchecked Sendable {
         entries = merged
         persist(merged)
         return true
+    }
+
+    private func visibleKeys(for now: Date) -> Set<String> {
+        let today = UsageHeatmapModel.dayKey(now)
+        if let visibleCache, visibleCache.dayKey == today {
+            return visibleCache.keys
+        }
+        let keys = Set(UsageHeatmapModel.visibleKeys(now: now))
+        visibleCache = (today, keys)
+        return keys
     }
 
     private func persist(_ entries: [String: TokenStats]) {

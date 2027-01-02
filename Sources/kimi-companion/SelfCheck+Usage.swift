@@ -413,6 +413,25 @@ extension SelfCheck {
             state.setDaily(snap)
             check("State.daily.dedupedPublish", dailyEmissions == 1)
 
+            let sameValueNewTime = DailyUsageSnapshot(
+                today: TokenStats(inputTokens: 1, outputTokens: 2),
+                capturedAt: now.addingTimeInterval(60)
+            )
+            state.setDaily(sameValueNewTime)
+            check("State.daily.ignoresCapturedAt", dailyEmissions == 1)
+
+            let balanceOutcome = ProviderBalanceState(
+                provider: .deepseek,
+                result: BalanceResult(provider: .deepseek, balance: 1, currency: .cny),
+                capturedAt: now
+            )
+            let balanceOutcomeLater = ProviderBalanceState(
+                provider: .deepseek,
+                result: BalanceResult(provider: .deepseek, balance: 1, currency: .cny),
+                capturedAt: now.addingTimeInterval(60)
+            )
+            check("State.balance.ignoresCapturedAt", balanceOutcome == balanceOutcomeLater)
+
             state.setDailyError("扫描失败")
             state.setDailyError("扫描失败")
             check("State.dailyError.dedupedPublish", errorEmissions == 1)

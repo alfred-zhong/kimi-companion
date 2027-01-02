@@ -117,15 +117,18 @@ public extension ProxyUpstreamClient {
     func shutdown() {}
 }
 
-/// 生产上游客户端：ephemeral HTTPS `URLSession`，不落盘缓存；拉取式读取 `AsyncBytes`，
-/// 消费者不取就不继续读上游，避免把整段 SSE 堆进内存。
-public struct URLSessionProxyUpstreamClient: ProxyUpstreamClient {
+/// 生产上游客户端：ephemeral HTTPS `URLSession`，不落盘缓存；按块读取响应，
+/// 消费者不取就不消费已到达的分块，避免逐字节 async 迭代与整段 SSE 常驻。
+public final class URLSessionProxyUpstreamClient: ProxyUpstreamClient, @unchecked Sendable {
 
     private let session: URLSession
+    private let delegate: ProxyUpstreamSessionDelegate
 
     public init(configuration: URLSessionConfiguration? = nil) {
         let config = configuration ?? Self.defaultConfiguration()
-        self.session = URLSession(configuration: config)
+        let delegate = ProxyUpstreamSessionDelegate()
+        self.delegate = delegate
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     static func defaultConfiguration() -> URLSessionConfiguration {
@@ -136,6 +139,7 @@ public struct URLSessionProxyUpstreamClient: ProxyUpstreamClient {
     }
 
     public func shutdown() {
+        delegate.cancelAll()
         session.invalidateAndCancel()
     }
 
@@ -149,64 +153,270 @@ public struct URLSessionProxyUpstreamClient: ProxyUpstreamClient {
             urlRequest.httpBody = request.body
         }
 
-        let (bytes, response) = try await session.bytes(for: urlRequest)
+        let stream = ProxyUpstreamStream()
+        let task = session.dataTask(with: urlRequest)
+        delegate.register(task: task, stream: stream)
+        task.resume()
+
+        let head: ProxyUpstreamResponseHead
+        do {
+            head = try await stream.waitForHead()
+        } catch {
+            task.cancel()
+            delegate.unregister(taskIdentifier: task.taskIdentifier)
+            throw error
+        }
+        let body = ProxyUpstreamBody(
+            next: { try await stream.nextChunk() },
+            cancel: {
+                stream.cancel()
+                task.cancel()
+            }
+        )
+        return ProxyUpstreamResponse(head: head, body: body)
+    }
+}
+
+/// 把所有 URLSession 回调按 taskIdentifier 路由到对应请求的流状态机。
+private final class ProxyUpstreamSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var streams: [Int: ProxyUpstreamStream] = [:]
+
+    func register(task: URLSessionTask, stream: ProxyUpstreamStream) {
+        lock.lock()
+        streams[task.taskIdentifier] = stream
+        lock.unlock()
+    }
+
+    func unregister(taskIdentifier: Int) {
+        lock.lock()
+        streams.removeValue(forKey: taskIdentifier)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let active = Array(streams.values)
+        streams.removeAll()
+        lock.unlock()
+        for stream in active { stream.cancel() }
+    }
+
+    private func stream(for task: URLSessionTask) -> ProxyUpstreamStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return streams[task.taskIdentifier]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let stream = stream(for: dataTask) else {
+            completionHandler(.cancel)
+            return
+        }
         guard let http = response as? HTTPURLResponse else {
-            bytes.task.cancel()
-            throw URLError(.badServerResponse)
+            stream.failHead(URLError(.badServerResponse))
+            completionHandler(.cancel)
+            return
         }
         let headers: [ProxyHeader] = http.allHeaderFields.compactMap { key, value in
             guard let name = key as? String else { return nil }
             return ProxyHeader(name: name, value: String(describing: value))
         }
+        stream.receiveHead(ProxyUpstreamResponseHead(statusCode: http.statusCode, headers: headers))
+        completionHandler(.allow)
+    }
 
-        let reader = URLSessionByteReader(bytes: bytes, task: bytes.task)
-        let body = ProxyUpstreamBody(
-            next: { try await reader.nextChunk() },
-            cancel: { reader.cancel() }
-        )
-        return ProxyUpstreamResponse(
-            head: ProxyUpstreamResponseHead(statusCode: http.statusCode, headers: headers),
-            body: body
-        )
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stream(for: dataTask)?.receive(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let stream = stream(for: task)
+        unregister(taskIdentifier: task.taskIdentifier)
+        stream?.finish(error: error)
     }
 }
 
-/// `URLSession.AsyncBytes` 的按行 / 8KB 拉取器：只在消费者调用 `nextChunk()` 时推进读取。
-private final class URLSessionByteReader: @unchecked Sendable {
-    private var iterator: URLSession.AsyncBytes.Iterator
-    private let task: URLSessionTask
+/// 单个上游响应的拉取式分块队列：head 一次到达，body 按消费者拉取逐块出队并唤醒等待者。
+private final class ProxyUpstreamStream: @unchecked Sendable {
     private let lock = NSLock()
+    private var headResult: Result<ProxyUpstreamResponseHead, Error>?
+    private var headWaiter: CheckedContinuation<ProxyUpstreamResponseHead, Error>?
+    private var chunks: [Data] = []
+    private var nextWaiter: CheckedContinuation<Data?, Error>?
+    private var pendingError: Error?
+    private var finished = false
     private var cancelled = false
+    private var readBuffer = Data()
 
-    init(bytes: URLSession.AsyncBytes, task: URLSessionTask) {
-        self.iterator = bytes.makeAsyncIterator()
-        self.task = task
+    func waitForHead() async throws -> ProxyUpstreamResponseHead {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if let headResult {
+                lock.unlock()
+                switch headResult {
+                case .success(let head): continuation.resume(returning: head)
+                case .failure(let error): continuation.resume(throwing: error)
+                }
+                return
+            }
+            if cancelled {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if finished {
+                lock.unlock()
+                continuation.resume(throwing: URLError(.badServerResponse))
+                return
+            }
+            headWaiter = continuation
+            lock.unlock()
+        }
+    }
+
+    func receiveHead(_ head: ProxyUpstreamResponseHead) {
+        lock.lock()
+        headResult = .success(head)
+        let waiter = headWaiter
+        headWaiter = nil
+        lock.unlock()
+        waiter?.resume(returning: head)
+    }
+
+    func failHead(_ error: Error) {
+        lock.lock()
+        if headResult == nil { headResult = .failure(error) }
+        let waiter = headWaiter
+        headWaiter = nil
+        lock.unlock()
+        waiter?.resume(throwing: error)
+    }
+
+    func receive(_ data: Data) {
+        if data.isEmpty { return }
+        lock.lock()
+        if cancelled || finished {
+            lock.unlock()
+            return
+        }
+        readBuffer.append(data)
+        let newlyAvailable = extractChunksLocked()
+        let waiter = nextWaiter
+        var resumeValue: Result<Data?, Error>?
+        if !newlyAvailable.isEmpty {
+            if waiter != nil {
+                nextWaiter = nil
+                resumeValue = .success(newlyAvailable.first)
+                if newlyAvailable.count > 1 {
+                    chunks.append(contentsOf: newlyAvailable.dropFirst())
+                }
+            } else {
+                chunks.append(contentsOf: newlyAvailable)
+            }
+        }
+        lock.unlock()
+        if let waiter, let resumeValue { waiter.resume(with: resumeValue) }
     }
 
     func nextChunk() async throws -> Data? {
-        if isCancelled { return nil }
-        var buffer = Data()
-        while let byte = try await iterator.next() {
-            if isCancelled { return nil }
-            buffer.append(byte)
-            // SSE 按行到达：遇到换行立刻 flush；普通响应积累到 8KB 再返回。
-            if byte == 0x0A || buffer.count >= 8_192 {
-                return buffer
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if !chunks.isEmpty {
+                let chunk = chunks.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: chunk)
+                return
+            }
+            if let error = pendingError {
+                pendingError = nil
+                lock.unlock()
+                continuation.resume(throwing: error)
+                return
+            }
+            if finished || cancelled {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            nextWaiter = continuation
+            lock.unlock()
+        }
+    }
+
+    private func extractChunksLocked() -> [Data] {
+        var result: [Data] = []
+        while !readBuffer.isEmpty {
+            let newlineOffset = readBuffer.firstIndex(of: 0x0A)
+                .map { readBuffer.distance(from: readBuffer.startIndex, to: $0) }
+            if let newlineOffset, newlineOffset < 8_192 {
+                let count = newlineOffset + 1
+                result.append(Data(readBuffer.prefix(count)))
+                readBuffer.removeFirst(count)
+                continue
+            }
+            if readBuffer.count >= 8_192 {
+                result.append(Data(readBuffer.prefix(8_192)))
+                readBuffer.removeFirst(8_192)
+                continue
+            }
+            break
+        }
+        return result
+    }
+
+    func finish(error: Error?) {
+        lock.lock()
+        finished = true
+        let headError = error ?? URLError(.badServerResponse)
+        if headResult == nil { headResult = .failure(headError) }
+        let headWaiter = self.headWaiter
+        self.headWaiter = nil
+        let nextWaiter = self.nextWaiter
+        self.nextWaiter = nil
+        var nextValue: Result<Data?, Error>?
+        var newChunks: [Data] = []
+        if !cancelled { newChunks = extractChunksLocked() }
+        if nextWaiter != nil {
+            if !newChunks.isEmpty {
+                nextValue = .success(newChunks.removeFirst())
+            } else if let error {
+                nextValue = .failure(error)
+            } else {
+                nextValue = .success(nil)
             }
         }
-        return buffer.isEmpty ? nil : buffer
+        // 尚有排队分块时错误留到分块读完后再抛；等待者被直接抛错时不再重复记录。
+        if let error, !cancelled {
+            let deliveredDirectly = nextWaiter != nil && newChunks.isEmpty
+            if !deliveredDirectly { pendingError = error }
+        }
+        if !newChunks.isEmpty { chunks.append(contentsOf: newChunks) }
+        lock.unlock()
+        if let headWaiter {
+            switch headResult! {
+            case .success(let head): headWaiter.resume(returning: head)
+            case .failure(let error): headWaiter.resume(throwing: error)
+            }
+        }
+        if let nextWaiter, let nextValue { nextWaiter.resume(with: nextValue) }
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
+        chunks.removeAll()
+        let headWaiter = self.headWaiter
+        self.headWaiter = nil
+        let nextWaiter = self.nextWaiter
+        self.nextWaiter = nil
         lock.unlock()
-        task.cancel()
-    }
-
-    private var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+        headWaiter?.resume(throwing: CancellationError())
+        nextWaiter?.resume(returning: nil)
     }
 }
