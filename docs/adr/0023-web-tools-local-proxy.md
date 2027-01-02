@@ -4,7 +4,7 @@ kimi-code 内置的 `WebSearch` / `FetchURL` 走 `[services.moonshot_search]` / 
 
 ## Status
 
-已采纳（Accepted）。扩展 [0002](0002-credentials-from-config-toml.md) / [0021](0021-commandcode-local-proxy.md) 的 `config.toml` 可写字段清单：新增受控写入 `[services.moonshot_search].base_url` 与 `[services.moonshot_fetch].base_url`。新增本 app 第二个入站网络服务（独立端口与 `DispatchQueue`，沿用 0021 的并发例外）。术语见 `GLOSSARY.md`（**Web 工具本地代理**、**Web 工具代理上游**、**服务地址**）。
+已废止（Removed）：移除「Web 工具本地代理」功能——偏好开关、`WebToolsProxyConfigurator` / `WebToolsProxyCoordinator` / `WebToolsProxyServer` / `DeepSeekWebToolsTranslator`、`SelfCheck` 覆盖与相关 UserDefaults 键均已删除；app 不再写 `[services.moonshot_search].base_url` / `[services.moonshot_fetch].base_url`，对 `config.toml` 的写入只剩 `[providers.CommandCode].base_url`（ADR-0021）。本文保留为历史决策。原状态：已采纳（Accepted），扩展 [0002](0002-credentials-from-config-toml.md) / [0021](0021-commandcode-local-proxy.md) 的 `config.toml` 可写字段清单：新增受控写入 `[services.moonshot_search].base_url` 与 `[services.moonshot_fetch].base_url`。新增本 app 第二个入站网络服务（独立端口与 `DispatchQueue`，沿用 0021 的并发例外）。术语见 `GLOSSARY.md`（**Web 工具本地代理**、**Web 工具代理上游**、**服务地址**）。
 
 ## Context
 

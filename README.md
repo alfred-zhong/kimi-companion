@@ -23,7 +23,6 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 - 自动定时刷新，默认 60s，可在偏好面板调为 30 / 60 / 120s；每次刷新实时查询 Provider 并**增量**读取会话日志，无磁盘缓存。
 - 偏好面板为每个 Provider 提供启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里；全部关闭时菜单栏显示 `—`。今日用量是全部会话的合并口径，**不受开关影响**（决策见 `docs/adr/0020-provider-enablement.md`）。
 - 偏好面板的「CommandCode 本地代理」开关：在 `127.0.0.1:48620` 运行本地反向代理，为发往 CommandCode Provider API 的请求按对话补上 `CommandCode-Session-Id`（值取自请求体里的 `prompt_cache_key` / `metadata.user_id`；已有头保留，取不到则原样透传），并托管 `~/.kimi-code/config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`。配额抓取继续直连记录的代理上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
-- 偏好面板的「Web 工具本地代理」开关：在 `127.0.0.1:48621` 运行本地代理，把 kimi-code 的 `WebSearch` / `FetchURL` 请求翻译成 DeepSeek Search / Fetch API，并托管 `~/.kimi-code/config.toml` 的 `[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url` 指向本机；鉴权头原样透传（凭据取自这两个段的 `api_key`）。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`（决策见 `docs/adr/0023-web-tools-local-proxy.md`）。
 - 偏好面板的「语音输入」：按住触发键（默认右 ⌘，可改选右 ⌥）说话，松开后把录音交给 DeepSeek 语音识别接口转写并写入当前聚焦输入框；屏幕底部居中显示录音浮层（录音中带计时 → 转写中 → 可选整理中 → 已上屏 / 失败原因），不展示文本，结束或失败约 1 秒后自动消失；开始与结束各响一个短提示音（沿用闪电说音色），录音中按 Esc 取消，120 秒自动结束。上屏用剪贴板 + ⌘V 并恢复剪贴板原内容；「识别后整理文本」默认关闭，开启后先用 `deepseek-flash` 去掉口语词、纠错与断句，整理失败回退原文；最终上屏文本去掉句末标点（保留句中与引号内非末尾标点）。录音自动跟随系统默认输入；若默认输入是蓝牙耳机则改用内置麦克风（输出仍走系统默认，避免把耳机切入 HFP 通话模式弹出音量提示框）。录音与文本只在内存，不落盘、不留历史；转写失败不粘贴、不重试。需要麦克风与辅助功能权限（偏好 section 常驻显示状态与「去开启」）；凭据为偏好面板「语音输入」section 里独立的 DeepSeek API Key 与接口地址（留空地址用官方默认，存 UserDefaults、明文），不读 `config.toml`，与余额侧共用凭据及 Provider 停用开关均无关；未填独立 Key 时不能启用并说明原因（ADR-0025）。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`，解析到已停用的 Provider 时显示 `⚠︎停用`。下拉菜单给出可照抄去改配置的中文说明。
 
@@ -74,7 +73,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 
 ## 凭据
 
-余额 / 配额侧凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；不读 Keychain、不解析 `api_key_env`。对 `config.toml` 的写回仅限两个本地代理开关对应的受控键：`[providers.CommandCode].base_url`（ADR-0021）与 `[services.moonshot_search].base_url` / `[services.moonshot_fetch].base_url`（ADR-0023）。凭据来源的例外是 `Kimi`（见下）。语音输入不用这两处，而是偏好面板里独立的 DeepSeek API Key 与接口地址（存 UserDefaults、明文，ADR-0025）；除此之外本 app 没有自己的凭据存储。
+余额 / 配额侧凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；不读 Keychain、不解析 `api_key_env`。对 `config.toml` 的写回仅限 CommandCode 本地代理开关对应的受控键：`[providers.CommandCode].base_url`（ADR-0021）。凭据来源的例外是 `Kimi`（见下）。语音输入不用这两处，而是偏好面板里独立的 DeepSeek API Key 与接口地址（存 UserDefaults、明文，ADR-0025）；除此之外本 app 没有自己的凭据存储。
 
 ```toml
 default_model = "OpenCode Go/deepseek-v4.1-flash"
@@ -102,7 +101,7 @@ base_url = "https://api.moonshot.cn/v1"
 api_key = "sk-..."
 ```
 
-- 新增 Kimi 支持本身不需要改任何配置（`config.toml` 的受控写入仅限两个本地代理开关的键，见上）。
+- 新增 Kimi 支持本身不需要改任何配置（`config.toml` 的受控写入仅限 CommandCode 本地代理开关的键，见上）。
 - 这把 key 每次刷新（30 / 60 / 120s）随 `Authorization: Bearer` 发往 `https://api.moonshot.cn` 一次，仅此一个用途。
 - 代价是与内置搜索 / 抓取工具段耦合：改动或删除该 `api_key` 会让余额一并降级为 `⚠︎凭据`，菜单里给出具体原因（段不存在 / `api_key` 为空 / 只写了 `api_key_env`）。
 - 这一例外记录在 `docs/adr/0008-kimi-balance-scope-and-currency.md`。
@@ -204,6 +203,6 @@ swift run kimi-companion --self-check
 - `0020-provider-enablement.md` — 为什么偏好设置里要有 Provider 启用开关，以及停用 / 全停用 / 自动模式的边界
 - `0021-commandcode-local-proxy.md` — CommandCode 本地反向代理：补每对话 `CommandCode-Session-Id` 与托管 `base_url`
 - `0022-usage-heatmap-history-archive.md` — 用量热力图：历史每日用量与每日用量存档
-- `0023-web-tools-local-proxy.md` — Web 工具本地代理：把 `WebSearch` / `FetchURL` 翻译到 DeepSeek Search / Fetch API 并托管两个 service 的 `base_url`
+- `0023-web-tools-local-proxy.md` — Web 工具本地代理：把 `WebSearch` / `FetchURL` 翻译到 DeepSeek Search / Fetch API 并托管两个 service 的 `base_url`（已废止，相关功能已移除）
 - `0024-voice-input.md` — 语音输入：按住触发键说话，DeepSeek 转写后写入当前输入框
 - `0025-voice-input-dedicated-credential.md` — 语音输入使用独立的 DeepSeek API Key 与接口地址（偏好面板输入，存 UserDefaults）

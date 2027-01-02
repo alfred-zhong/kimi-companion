@@ -7,10 +7,6 @@ enum CommandCodeProxyAlertPresenter {
         show(title: content.title, info: content.info)
     }
 
-    static func present(_ content: WebToolsProxyCoordinator.Alert) {
-        show(title: content.title, info: content.info)
-    }
-
     private static func show(title: String, info: String) {
         let alert = NSAlert()
         alert.messageText = title

@@ -34,24 +34,6 @@ _Avoid_: 网关、中间件、转发器
 开启 CommandCode 本地代理之前配置的 CommandCode 上游地址；代理转发与 kimi-companion 的配额抓取都以它为目标，关闭代理时据它还原配置。
 _Avoid_: 真实地址、官方地址（用户可配置自定义上游）
 
-## Web 工具
-
-**Web 工具**:
-kimi-code 内置的两个联网工具：`WebSearch`（网页搜索）与 `FetchURL`（抓取并读取单个网页）；各自调用一个外部服务，请求协议是 Moonshot 专用形状。
-_Avoid_: 联网功能、搜索服务、抓取服务（「服务」指的是它调用的外部端点，不是工具本身）
-
-**Web 工具本地代理**:
-kimi-companion 内置的第二个本机代理，接收 kimi-code 的 `WebSearch` / `FetchURL` 请求，把 Moonshot 协议翻译成 DeepSeek Search / Fetch API 后转发到 DeepSeek，再把响应翻译回 kimi-code 能读的形状。
-_Avoid_: 搜索代理、fetch 代理、网关（它同时服务两个工具，且做的是协议翻译）
-
-**Web 工具代理上游**:
-开启 Web 工具本地代理之前，`[services.moonshot_search]` / `[services.moonshot_fetch]` 两个服务地址（通常是 Moonshot 的 `/v1/tools/search`、`/v1/tools/fetch`）；关闭代理时据它还原配置。它与转发目标（固定的 DeepSeek 端点）是两回事。
-_Avoid_: 上游（未说明是原服务地址还是转发目标）、DeepSeek 地址
-
-**服务地址**:
-kimi-code `config.toml` 里 `[services.moonshot_search]` 与 `[services.moonshot_fetch]` 的 `base_url`；一个工具一个地址，代理开启期间两者都指向本机 Web 工具本地代理，关闭时还原为**Web 工具代理上游**。
-_Avoid_: base_url（未说明是 provider 段还是 services 段）、端点
-
 ## 用量
 
 **合并口径**:

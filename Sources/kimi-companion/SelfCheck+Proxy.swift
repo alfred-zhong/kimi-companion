@@ -521,7 +521,7 @@ extension SelfCheck {
                 check("Proxy.Parser.chunkedComplete", false)
             }
 
-            // 共享回环代理模块：两个 server 启动器共用同一套失败语义与端口占用检查。
+            // 共享回环代理模块：端口占用检查。
             let shared = try? CommandCodeProxyServer(
                 port: 0,
                 upstreamBaseURL: "https://upstream.test/provider/v1",
@@ -530,9 +530,13 @@ extension SelfCheck {
             let sharedPort = shared?.start(timeout: 2).value
             check("Proxy.Loopback.starts", sharedPort != nil)
             if let sharedPort {
-                let occupant = WebToolsProxyServer(port: sharedPort)
-                check("Proxy.Loopback.portBusy", occupant.start(timeout: 1).value == nil)
-                occupant.stop()
+                let occupant = try? CommandCodeProxyServer(
+                    port: sharedPort,
+                    upstreamBaseURL: "https://upstream.test/provider/v1",
+                    upstreamClient: nil
+                )
+                check("Proxy.Loopback.portBusy", occupant?.start(timeout: 1).value == nil)
+                occupant?.stop()
             }
             shared?.stop()
         }

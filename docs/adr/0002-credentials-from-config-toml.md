@@ -4,7 +4,7 @@ provider 凭据**只读** `~/.kimi-code/config.toml` 里 `[providers.<段名>].a
 
 ## Status
 
-已采纳（Accepted）。凭据来源范围被 [0008](0008-kimi-balance-scope-and-currency.md) 部分修订：`Kimi` 的凭据来自 `[services.moonshot_search]` / `[services.moonshot_fetch]`，其余 provider 仍只读 `[providers.<段名>]`。对 `config.toml` 的受控写入范围见 [0021](0021-commandcode-local-proxy.md)（`[providers.CommandCode].base_url`）与 [0023](0023-web-tools-local-proxy.md)（`[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url`）。另见 [0025](0025-voice-input-dedicated-credential.md)：语音输入的凭据改为偏好设置里的独立 DeepSeek API Key / 接口地址（存 UserDefaults），是 0008「app 自存 key」否决项的语音输入专属例外；其余凭据来源不变。
+已采纳（Accepted）。凭据来源范围被 [0008](0008-kimi-balance-scope-and-currency.md) 部分修订：`Kimi` 的凭据来自 `[services.moonshot_search]` / `[services.moonshot_fetch]`，其余 provider 仍只读 `[providers.<段名>]`。对 `config.toml` 的受控写入范围见 [0021](0021-commandcode-local-proxy.md)（`[providers.CommandCode].base_url`）。另见 [0025](0025-voice-input-dedicated-credential.md)：语音输入的凭据改为偏好设置里的独立 DeepSeek API Key / 接口地址（存 UserDefaults），是 0008「app 自存 key」否决项的语音输入专属例外；其余凭据来源不变。
 
 ## Context
 
@@ -25,7 +25,7 @@ provider 凭据**只读** `~/.kimi-code/config.toml` 里 `[providers.<段名>].a
 - `KimiConfigSource` 只读 `~/.kimi-code/config.toml`，取出 `default_model` 与 `[providers.*]` 段里的 `base_url` / `api_key`；段名逐字保留（`"OpenCode Go"` 含空格）。
 - **空字符串（含全空白）等于「没有凭据」**：`apiKey` 归一化为 `nil`。
 - **`api_key_env` 视为凭据不可解析**：本 app 不调用 `getenv`。段里只有 `api_key_env` 而没有内联 `api_key` 时报 `credentialEnv`，菜单里给出明确说明（「使用 api_key_env，本 app 只读内联 api_key」），而不是猜一个值或静默失败。
-- 凭据语境下**只读，绝不写回** `config.toml`（受控写入仅限 [0021](0021-commandcode-local-proxy.md) / [0023](0023-web-tools-local-proxy.md) 的代理托管键）；不读 Keychain；不读 kimi-code 本地 HTTP server（`server/instances/*.json`、`server.token`、`mcp.json` 一律不碰）。
+- 凭据语境下**只读，绝不写回** `config.toml`（受控写入仅限 [0021](0021-commandcode-local-proxy.md) 的代理托管键）；不读 Keychain；不读 kimi-code 本地 HTTP server（`server/instances/*.json`、`server.token`、`mcp.json` 一律不碰）。
 - 凭据在每次 tick 重新从文件读取（`LiveBalanceSource.capture` 内调 `config.load()`）：用户在 kimi-code 里改了 key，下一个 tick 即生效，无需重启。
 - 凭据来源抽象为 `CredentialSource`（`resolve(_ name: String) -> String?`，`name` 是段名逐字），由 `TomlCredentialSource` 实现；协议形状与 omp-companion 保持平行，使 `BalanceProvider` 的实现两边可以对照。
 - 请求侧一律 `Authorization: Bearer <api_key>`，10 秒超时。
