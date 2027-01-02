@@ -11,11 +11,10 @@ public enum VoiceAudio {
     public static let maxUploadBytes = 8 * 1024 * 1024
 
     /// 把 16 kHz 单声道 16 位小端 PCM 封装成 WAV；尾部不足一个采样的字节丢弃。
-    public static func wavData(pcm: Data, sampleRate: Int = Int(sampleRate)) -> Data {
+    public static func wavData(pcm: Data) -> Data {
         let alignedCount = pcm.count - (pcm.count % 2)
         let payload = alignedCount == pcm.count ? pcm : pcm.prefix(alignedCount)
-        let channels: UInt16 = 1
-        let bitsPerSample: UInt16 = 16
+        let sampleRate = Int(Self.sampleRate)
         let blockAlign = channels * (bitsPerSample / 8)
         let byteRate = UInt32(sampleRate) * UInt32(blockAlign)
 
@@ -37,7 +36,7 @@ public enum VoiceAudio {
         return data
     }
 
-    /// 一段由若干音符拼成的正弦短音（带首尾淡入淡出，避免爆音），封装成 16 kHz 单声道 WAV。
+    /// 一段由若干音符拼成的三角波短音（带首尾淡入淡出，避免爆音），封装成 16 kHz 单声道 WAV。
     public static func toneWAV(notes: [(frequency: Double, milliseconds: Int)]) -> Data {
         let rate = Int(sampleRate)
         var samples: [Int16] = []

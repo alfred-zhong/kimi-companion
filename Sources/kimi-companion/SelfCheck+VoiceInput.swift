@@ -63,8 +63,11 @@ extension SelfCheck {
             check("Voice.Coord.releaseOverlayStages",
                   h.overlayLog.compactMap { $0?.stage } == [.recording, .transcribing, .inserted])
             check("Voice.Coord.releasePhaseInserted", h.coordinator.phase == .inserted)
-            check("Voice.Coord.dismissDelay", h.scheduler.pendingDelays == [1.0])
+            check("Voice.Coord.restoreDelay", h.scheduler.pendingDelays == [0.15, 1.0])
+            check("Voice.Coord.restoreNotYet", h.restoredClipboard == 0)
             check("Voice.Coord.releaseMenuBarProcessing", h.menuBarLog.last == .processing)
+            h.fireRestore()
+            check("Voice.Coord.clipboardRestored", h.restoredClipboard == 1)
             h.fireDismiss()
             check("Voice.Coord.afterDismissIdle", h.coordinator.phase == .idle)
             check("Voice.Coord.afterDismissOverlayHidden", h.overlayLog.last! == nil)
@@ -214,6 +217,40 @@ extension SelfCheck {
                   h.recorder.started == 0 && h.overlayLog.isEmpty && h.coordinator.phase == .idle)
         }
 
+        // 运行期权限缺失：不开始录音、不响提示音、显示失败原因、不粘贴。
+        do {
+            let h = VoiceHarness()
+            h.permissions = VoiceInputPermissionSnapshot(microphoneGranted: false, accessibilityGranted: true)
+            h.coordinator.triggerDown()
+            check("Voice.Coord.missingMicPermission",
+                  h.recorder.started == 0 && h.startTones == 0 && h.inserted.isEmpty
+                    && h.coordinator.phase == .failed(.microphonePermission))
+        }
+        do {
+            let h = VoiceHarness()
+            h.permissions = VoiceInputPermissionSnapshot(microphoneGranted: true, accessibilityGranted: false)
+            h.coordinator.triggerDown()
+            check("Voice.Coord.missingAxPermission",
+                  h.recorder.started == 0 && h.startTones == 0 && h.inserted.isEmpty
+                    && h.coordinator.phase == .failed(.accessibilityPermission))
+        }
+
+        // 结果展示的 1 秒内可以开始新的一轮（转写 / 整理中忽略，结果态不忽略）。
+        do {
+            let h = VoiceHarness()
+            h.autoTranscribe = .success("第一句")
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.firstRoundInserted", h.coordinator.phase == .inserted)
+            h.coordinator.triggerDown()
+            check("Voice.Coord.newRoundDuringResult",
+                  h.coordinator.phase != .idle && h.recorder.started == 2
+                    && h.overlayLog.last! == nil)
+            h.scheduler.fireNextPending(matching: 0.2)
+            check("Voice.Coord.newRoundRecording",
+                  h.startTones == 2 && h.coordinator.phase != .inserted)
+        }
+
         // 凭据不可用：不开始录音、不响提示音、显示失败原因、不粘贴。
         do {
             let h = VoiceHarness()
@@ -273,7 +310,7 @@ extension SelfCheck {
         // WAV 编码：16 位 PCM、单声道、16 kHz。
         do {
             let pcm = Data([0x01, 0x00, 0x02, 0x00])
-            let wav = VoiceAudio.wavData(pcm: pcm, sampleRate: 16000)
+            let wav = VoiceAudio.wavData(pcm: pcm)
             check("Voice.Audio.wavSize", wav.count == 44 + 4)
             check("Voice.Audio.wavRIFF", ascii(wav, 0..<4) == "RIFF")
             check("Voice.Audio.wavChunkSize", le32(wav, 4) == 40)
@@ -518,8 +555,8 @@ extension SelfCheck {
             check("Voice.ASR.missingText",
                   failure(run { await makeClient().transcribe(wav: wav, credential: cred) }) == .transcriptionFailed)
             MockVoiceURLProtocol.configure(statusCode: 200, body: Data(#"{"text":"x"}"#.utf8))
-            check("Voice.ASR.missingDuration",
-                  failure(run { await makeClient().transcribe(wav: wav, credential: cred) }) == .transcriptionFailed)
+            check("Voice.ASR.missingDurationTolerated",
+                  success(run { await makeClient().transcribe(wav: wav, credential: cred) }) == "x")
             MockVoiceURLProtocol.configure(
                 statusCode: 200,
                 body: Data(#"{"text":"x","duration_ms":"10"}"#.utf8)
@@ -615,7 +652,7 @@ extension SelfCheck {
             check("Voice.Settings.defaultOrganize", store.voiceInputOrganizeEnabled == false)
             check("Voice.Settings.noWriteWhenMissing",
                   defaults.object(forKey: SettingsStore.voiceInputEnabledKey) == nil
-                    && defaults.object(forKey: SettingsStore.voiceInputTriggerKeyKey) == nil
+                    && defaults.object(forKey: SettingsStore.voiceInputTriggerKeyName) == nil
                     && defaults.object(forKey: SettingsStore.voiceInputOrganizeEnabledKey) == nil)
             store.voiceInputEnabled = true
             store.voiceInputTriggerKey = .leftOption
@@ -629,11 +666,11 @@ extension SelfCheck {
             let suite = "voice-settings-\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
-            defaults.set("not-a-trigger", forKey: SettingsStore.voiceInputTriggerKeyKey)
+            defaults.set("not-a-trigger", forKey: SettingsStore.voiceInputTriggerKeyName)
             let store = SettingsStore(defaults: defaults)
             check("Voice.Settings.invalidTriggerFallback", store.voiceInputTriggerKey == .rightCommand)
             check("Voice.Settings.invalidTriggerHealed",
-                  defaults.string(forKey: SettingsStore.voiceInputTriggerKeyKey) == "right-command")
+                  defaults.string(forKey: SettingsStore.voiceInputTriggerKeyName) == "right-command")
         }
 
         // 触发键与失败文案。
@@ -658,6 +695,8 @@ extension SelfCheck {
                 (.transcriptionFailed, "转写失败"),
                 (.emptyTranscription, "未识别到文字"),
                 (.microphoneUnavailable, "麦克风不可用"),
+                (.microphonePermission, "缺少麦克风权限"),
+                (.accessibilityPermission, "缺少辅助功能权限"),
                 (.recordingFailed, "录音失败"),
             ]
             for (failure, message) in failures {
@@ -677,12 +716,12 @@ extension SelfCheck {
             check("Voice.Prefs.itemsOrder", items.map(\.kind) == [.microphone, .accessibility])
             check("Voice.Prefs.itemsTitles", items.map(\.title) == ["麦克风", "辅助功能"])
             check("Voice.Prefs.missingHasAction",
-                  items.allSatisfy { !$0.granted && $0.actionTitle == "去开启" && $0.action != nil })
-            check("Voice.Prefs.micActionTarget", items[0].action == .microphone)
-            check("Voice.Prefs.axActionTarget", items[1].action == .accessibility)
+                  items.allSatisfy { !$0.granted && $0.actionTitle == "去开启" })
+            check("Voice.Prefs.micActionTarget", items[0].kind == .microphone)
+            check("Voice.Prefs.axActionTarget", items[1].kind == .accessibility)
             let granted = VoiceInputPreferencesModel.permissionItems(both)
             check("Voice.Prefs.grantedNoAction",
-                  granted.allSatisfy { $0.granted && $0.actionTitle == nil && $0.action == nil })
+                  granted.allSatisfy { $0.granted && $0.actionTitle == nil })
 
             check("Voice.Prefs.enableAllowed",
                   VoiceInputPreferencesModel.enableDecision(permissions: both, credential: .available) == .allow)
@@ -922,7 +961,9 @@ final class VoiceHarness {
     var organizeCalls: [String] = []
     var enabled = true
     var organizeEnabled = false
+    var permissions = VoiceInputPermissionSnapshot(microphoneGranted: true, accessibilityGranted: true)
     var credential: VoiceCredentialAvailability = .available
+    var restoredClipboard = 0
     var now = Date(timeIntervalSince1970: 1_000_000)
     var autoTranscribe: Result<String, VoiceInputFailure>? = .success("你好")
     var pendingTranscribe: ((Result<String, VoiceInputFailure>) -> Void)?
@@ -952,10 +993,15 @@ final class VoiceHarness {
                 }
             },
             insertText: { [weak self] text in self?.inserted.append(text) },
+            restoreClipboard: { [weak self] in self?.restoredClipboard += 1 },
             playStartTone: { [weak self] in self?.startTones += 1 },
             playEndTone: { [weak self] in self?.endTones += 1 },
             overlay: { [weak self] state in self?.overlayLog.append(state) },
             menuBar: { [weak self] state in self?.menuBarLog.append(state) },
+            permissions: { [weak self] in
+                self?.permissions
+                    ?? VoiceInputPermissionSnapshot(microphoneGranted: true, accessibilityGranted: true)
+            },
             credentialAvailability: { [weak self] in self?.credential ?? .available },
             isEnabled: { [weak self] in self?.enabled ?? false },
             isOrganizeEnabled: { [weak self] in self?.organizeEnabled ?? false },
@@ -968,6 +1014,10 @@ final class VoiceHarness {
     func pressAndConfirm() {
         coordinator.triggerDown()
         scheduler.fireNextPending(matching: 0.2)
+    }
+
+    func fireRestore() {
+        scheduler.fireNextPending(matching: 0.15)
     }
 
     func fireDismiss() {

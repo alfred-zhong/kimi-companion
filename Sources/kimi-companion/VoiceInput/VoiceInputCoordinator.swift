@@ -36,10 +36,12 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         public var transcribe: (Data, @escaping (Result<String, VoiceInputFailure>) -> Void) -> Void
         public var organize: (String, @escaping (Result<String, VoiceInputFailure>) -> Void) -> Void
         public var insertText: (String) -> Void
+        public var restoreClipboard: () -> Void
         public var playStartTone: () -> Void
         public var playEndTone: () -> Void
         public var overlay: (VoiceOverlayState?) -> Void
         public var menuBar: (VoiceMenuBarState) -> Void
+        public var permissions: () -> VoiceInputPermissionSnapshot
         public var credentialAvailability: () -> VoiceCredentialAvailability
         public var isEnabled: () -> Bool
         public var isOrganizeEnabled: () -> Bool
@@ -49,6 +51,7 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
 
     public static let confirmDelay: TimeInterval = 0.2
     public static let maxRecordingDuration: TimeInterval = 120
+    public static let clipboardRestoreDelay: TimeInterval = 0.15
     public static let resultDisplayDuration: TimeInterval = 1.0
 
     private let ports: Ports
@@ -56,6 +59,7 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
 
     private var confirmTask: VoiceInputCancellable?
     private var maxDurationTask: VoiceInputCancellable?
+    private var restoreTask: VoiceInputCancellable?
     private var dismissTask: VoiceInputCancellable?
 
     public init(ports: Ports) {
@@ -65,9 +69,29 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     // MARK: - 触发事件
 
     /// 触发键按下：立刻开始缓冲录音，满 200ms 且未按其他键才确认进入录音中。
+    /// 转写 / 整理 / 录音进行中忽略；结果展示的 1 秒内可按新的一轮。
     public func triggerDown() {
         guard ports.isEnabled() else { return }
-        guard phase == .idle else { return }
+        switch phase {
+        case .idle:
+            break
+        case .inserted, .failed:
+            dismissTask?.cancel()
+            dismissTask = nil
+            phase = .idle
+            publish()
+        default:
+            return
+        }
+        let permissions = ports.permissions()
+        guard permissions.microphoneGranted else {
+            beginFailure(.microphonePermission)
+            return
+        }
+        guard permissions.accessibilityGranted else {
+            beginFailure(.accessibilityPermission)
+            return
+        }
         if case .unavailable = ports.credentialAvailability() {
             beginFailure(.credentialUnavailable)
             return
@@ -191,6 +215,12 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         ports.insertText(text)
         phase = .inserted
         publish()
+        restoreTask?.cancel()
+        restoreTask = ports.scheduler.after(Self.clipboardRestoreDelay) { [weak self] in
+            guard let self else { return }
+            self.restoreTask = nil
+            self.ports.restoreClipboard()
+        }
         scheduleDismiss()
     }
 
@@ -210,6 +240,8 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
     private func returnToIdle() {
         dismissTask?.cancel()
         dismissTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
         phase = .idle
         publish()
     }

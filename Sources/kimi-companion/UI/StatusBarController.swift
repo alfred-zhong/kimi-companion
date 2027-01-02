@@ -238,7 +238,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         let voiceSymbol = VoiceMenuBarPresentation.symbolName(for: voiceInputState)
         let cacheKey: String
         if voiceSymbol != nil {
-            cacheKey = "voice#\(voiceInputState)"
+            switch voiceInputState {
+            case .recording: cacheKey = "voice#recording"
+            case .processing: cacheKey = "voice#processing"
+            case .idle: cacheKey = "voice#idle"
+            }
         } else {
             cacheKey = visible ? "\(pid.rawValue)#\(active ? "active" : "idle")" : "none"
         }

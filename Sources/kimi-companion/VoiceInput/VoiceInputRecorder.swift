@@ -65,7 +65,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
             return data
         }
         guard !snapshot.isEmpty else { return nil }
-        return VoiceAudio.wavData(pcm: snapshot, sampleRate: Int(VoiceAudio.sampleRate))
+        return VoiceAudio.wavData(pcm: snapshot)
     }
 
     func cancel() {

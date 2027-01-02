@@ -90,7 +90,7 @@ final class VoiceInputOverlayPresenter {
     }
 
     private func positionPanel() {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        guard let screen = NSScreen.screens.first ?? NSScreen.main else { return }
         let visible = screen.visibleFrame
         let origin = NSPoint(
             x: visible.midX - Self.size.width / 2,

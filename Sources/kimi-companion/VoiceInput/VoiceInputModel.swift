@@ -47,6 +47,8 @@ public enum VoiceInputFailure: String, Error, Equatable, Sendable {
     case transcriptionFailed
     case emptyTranscription
     case microphoneUnavailable
+    case microphonePermission
+    case accessibilityPermission
     case recordingFailed
 
     public var message: String {
@@ -63,6 +65,8 @@ public enum VoiceInputFailure: String, Error, Equatable, Sendable {
         case .transcriptionFailed: return "转写失败"
         case .emptyTranscription: return "未识别到文字"
         case .microphoneUnavailable: return "麦克风不可用"
+        case .microphonePermission: return "缺少麦克风权限"
+        case .accessibilityPermission: return "缺少辅助功能权限"
         case .recordingFailed: return "录音失败"
         }
     }

@@ -34,21 +34,34 @@ public enum VoiceMultipart {
         "kimi-companion-\(UUID().uuidString)"
     }
 
-    public static func audioFileBody(
-        wav: Data,
-        boundary: String,
-        fieldName: String = "file",
-        filename: String = "audio.wav"
-    ) -> Data {
+    public static func audioFileBody(wav: Data, boundary: String) -> Data {
         var data = Data(capacity: wav.count + 256)
         func append(_ string: String) { data.append(contentsOf: string.utf8) }
         append("--\(boundary)\r\n")
-        append("Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(filename)\"\r\n")
+        append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
         append("Content-Type: audio/wav\r\n")
         append("\r\n")
         data.append(wav)
         append("\r\n--\(boundary)--\r\n")
         return data
+    }
+}
+
+/// 共用的 POST 请求构造。
+enum VoiceHTTPRequest {
+    static func make(
+        url: URL,
+        credential: VoiceDeepSeekCredential,
+        contentType: String,
+        body: Data
+    ) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(credential.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        return request
     }
 }
 
@@ -96,12 +109,12 @@ public struct VoiceTranscriptionClient: Sendable {
 
     public func transcribe(wav: Data, credential: VoiceDeepSeekCredential) async -> Result<String, VoiceInputFailure> {
         let boundary = VoiceMultipart.makeBoundary()
-        var request = URLRequest(url: credential.asrURL)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(credential.apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = VoiceMultipart.audioFileBody(wav: wav, boundary: boundary)
+        let request = VoiceHTTPRequest.make(
+            url: credential.asrURL,
+            credential: credential,
+            contentType: "multipart/form-data; boundary=\(boundary)",
+            body: VoiceMultipart.audioFileBody(wav: wav, boundary: boundary)
+        )
 
         do {
             let (data, response) = try await http.send(request, timeoutSeconds: Self.timeoutSeconds)
@@ -123,8 +136,8 @@ public struct VoiceTranscriptionClient: Sendable {
 
     private struct ASRResponse: Decodable {
         let text: String
-        /// 仅用于解码校验，不展示。
-        let durationMs: Int
+        /// 仅用于解码校验，不展示；字段缺省时容忍，类型不对则解码失败。
+        let durationMs: Int?
 
         enum CodingKeys: String, CodingKey {
             case text
@@ -157,12 +170,12 @@ public struct VoiceOrganizeClient: Sendable {
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             return .failure(.transcriptionFailed)
         }
-        var request = URLRequest(url: credential.responsesURL)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(credential.apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = body
+        let request = VoiceHTTPRequest.make(
+            url: credential.responsesURL,
+            credential: credential,
+            contentType: "application/json",
+            body: body
+        )
 
         do {
             let (data, response) = try await http.send(request, timeoutSeconds: Self.timeoutSeconds)

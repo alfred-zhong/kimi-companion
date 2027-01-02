@@ -23,7 +23,6 @@ public struct VoicePermissionItem: Equatable, Sendable {
     public let title: String
     public let granted: Bool
     public let actionTitle: String?
-    public let action: VoicePermissionKind?
 }
 
 /// 用户尝试打开「启用语音输入」时的判定结果。
@@ -44,15 +43,13 @@ public enum VoiceInputPreferencesModel {
                 kind: .microphone,
                 title: microphoneTitle,
                 granted: snapshot.microphoneGranted,
-                actionTitle: snapshot.microphoneGranted ? nil : enableActionTitle,
-                action: snapshot.microphoneGranted ? nil : .microphone
+                actionTitle: snapshot.microphoneGranted ? nil : enableActionTitle
             ),
             VoicePermissionItem(
                 kind: .accessibility,
                 title: accessibilityTitle,
                 granted: snapshot.accessibilityGranted,
-                actionTitle: snapshot.accessibilityGranted ? nil : enableActionTitle,
-                action: snapshot.accessibilityGranted ? nil : .accessibility
+                actionTitle: snapshot.accessibilityGranted ? nil : enableActionTitle
             ),
         ]
     }

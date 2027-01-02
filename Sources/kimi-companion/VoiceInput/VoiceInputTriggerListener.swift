@@ -80,6 +80,11 @@ final class VoiceInputTriggerListener {
             if pressed && !triggerHeld {
                 triggerHeld = true
                 onDown()
+                // 按下触发键时已有其他修饰键按住（如先按住左 Command 再按右 Command）→ 视为组合键。
+                let others: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+                if !event.modifierFlags.intersection(others).subtracting(triggerFlag).isEmpty {
+                    onOtherKey()
+                }
             } else if !pressed && triggerHeld {
                 triggerHeld = false
                 onUp()

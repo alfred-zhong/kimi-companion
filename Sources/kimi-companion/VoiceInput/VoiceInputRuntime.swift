@@ -70,7 +70,7 @@ final class VoiceInputRuntime {
     private let scheduler = VoiceTimerScheduler()
     private let overlay = VoiceInputOverlayPresenter()
     private let tonePlayer = VoiceInputTonePlayer()
-    private let inserter: VoiceInputTextInserter
+    private let inserter = VoiceInputTextInserter()
     private let recorder = VoiceInputRecorder()
     private let transcriptionClient = VoiceTranscriptionClient()
     private let organizeClient = VoiceOrganizeClient()
@@ -82,42 +82,28 @@ final class VoiceInputRuntime {
     init(settings: SettingsStore, configSource: KimiConfigSource) {
         self.settings = settings
         self.configSource = configSource
-        self.inserter = VoiceInputTextInserter(scheduler: scheduler)
 
         let ports = VoiceInputCoordinator.Ports(
             recorder: recorder,
             transcribe: { [weak self] wav, completion in
                 guard let self else { return }
-                let source = self.configSource
                 let client = self.transcriptionClient
-                Task {
-                    let result: Result<String, VoiceInputFailure>
-                    switch VoiceDeepSeekCredential.load(from: source) {
-                    case .success(let credential):
-                        result = await client.transcribe(wav: wav, credential: credential)
-                    case .failure:
-                        result = .failure(.credentialUnavailable)
-                    }
-                    Task { @MainActor in completion(result) }
-                }
+                self.runWithCredential({ credential in
+                    await client.transcribe(wav: wav, credential: credential)
+                }, completion: completion)
             },
             organize: { [weak self] text, completion in
                 guard let self else { return }
-                let source = self.configSource
                 let client = self.organizeClient
-                Task {
-                    let result: Result<String, VoiceInputFailure>
-                    switch VoiceDeepSeekCredential.load(from: source) {
-                    case .success(let credential):
-                        result = await client.organize(text: text, credential: credential)
-                    case .failure:
-                        result = .failure(.credentialUnavailable)
-                    }
-                    Task { @MainActor in completion(result) }
-                }
+                self.runWithCredential({ credential in
+                    await client.organize(text: text, credential: credential)
+                }, completion: completion)
             },
             insertText: { [weak self] text in
                 self?.inserter.insert(text)
+            },
+            restoreClipboard: { [weak self] in
+                self?.inserter.restoreClipboard()
             },
             playStartTone: { [weak self] in
                 self?.tonePlayer.playStart()
@@ -131,6 +117,7 @@ final class VoiceInputRuntime {
             menuBar: { [weak self] state in
                 self?.menuBarStateHandler?(state)
             },
+            permissions: { [permissions] in permissions.snapshot() },
             credentialAvailability: { [configSource] in
                 VoiceDeepSeekCredential.availability(from: configSource)
             },
@@ -140,6 +127,24 @@ final class VoiceInputRuntime {
             now: { Date() }
         )
         self.coordinator = VoiceInputCoordinator(ports: ports)
+    }
+
+    /// 网络请求前现读 DeepSeek 凭据，并在主线程回调结果。
+    private func runWithCredential<T: Sendable>(
+        _ work: @escaping (VoiceDeepSeekCredential) async -> Result<T, VoiceInputFailure>,
+        completion: @escaping (Result<T, VoiceInputFailure>) -> Void
+    ) {
+        let source = configSource
+        Task {
+            let result: Result<T, VoiceInputFailure>
+            switch VoiceDeepSeekCredential.load(from: source) {
+            case .success(let credential):
+                result = await work(credential)
+            case .failure:
+                result = .failure(.credentialUnavailable)
+            }
+            Task { @MainActor in completion(result) }
+        }
     }
 
     deinit {
@@ -182,16 +187,23 @@ final class VoiceInputRuntime {
     // MARK: - 偏好 section 的动作
 
     func refreshState() {
+        _ = updatePermissionState()
+    }
+
+    /// 刷新权限快照与不能启用的原因，并返回本次判定。
+    private func updatePermissionState() -> VoiceInputEnableDecision {
         let snapshot = permissions.snapshot()
         settings.voiceInputMicrophoneGranted = snapshot.microphoneGranted
         settings.voiceInputAccessibilityGranted = snapshot.accessibilityGranted
         let credential = VoiceDeepSeekCredential.availability(from: configSource)
-        switch VoiceInputPreferencesModel.enableDecision(permissions: snapshot, credential: credential) {
+        let decision = VoiceInputPreferencesModel.enableDecision(permissions: snapshot, credential: credential)
+        switch decision {
         case .allow:
             settings.voiceInputNotice = nil
         case .block(let reason, _, _):
             settings.voiceInputNotice = reason
         }
+        return decision
     }
 
     func handleEnableToggle(_ enabled: Bool) {
@@ -202,19 +214,13 @@ final class VoiceInputRuntime {
             refreshState()
             return
         }
-        let snapshot = permissions.snapshot()
-        let credential = VoiceDeepSeekCredential.availability(from: configSource)
-        switch VoiceInputPreferencesModel.enableDecision(permissions: snapshot, credential: credential) {
+        switch updatePermissionState() {
         case .allow:
-            settings.voiceInputNotice = nil
             settings.voiceInputEnabled = true
-        case .block(let reason, let requestMicrophone, let openAccessibility):
+        case .block(_, let requestMicrophone, let openAccessibility):
             if settings.voiceInputEnabled {
                 settings.voiceInputEnabled = false
             }
-            settings.voiceInputMicrophoneGranted = snapshot.microphoneGranted
-            settings.voiceInputAccessibilityGranted = snapshot.accessibilityGranted
-            settings.voiceInputNotice = reason
             if requestMicrophone {
                 permissions.requestMicrophoneAccess { [weak self] _ in
                     self?.refreshState()

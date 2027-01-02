@@ -19,7 +19,7 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     static let webToolsProxyUpstreamsKey = "webToolsProxyUpstreams"
     /// 语音输入偏好：启用开关、触发键、识别后整理开关（ADR-0024）。
     static let voiceInputEnabledKey = "voiceInputEnabled"
-    static let voiceInputTriggerKeyKey = "voiceInputTriggerKey"
+    static let voiceInputTriggerKeyName = "voiceInputTriggerKey"
     static let voiceInputOrganizeEnabledKey = "voiceInputOrganizeEnabled"
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
@@ -114,7 +114,7 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
 
     /// 按住说话用的触发键；默认右 Command，非法存量值回退默认。
     @Published public var voiceInputTriggerKey: VoiceTriggerKey {
-        didSet { defaults.set(voiceInputTriggerKey.rawValue, forKey: Self.voiceInputTriggerKeyKey) }
+        didSet { defaults.set(voiceInputTriggerKey.rawValue, forKey: Self.voiceInputTriggerKeyName) }
     }
 
     /// 识别后是否整理文本；默认关闭，键不存在时不写盘。
@@ -188,11 +188,11 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         self.webToolsProxyEnabled = defaults.bool(forKey: Self.webToolsProxyEnabledKey)
         self.voiceInputEnabled = defaults.bool(forKey: Self.voiceInputEnabledKey)
         self.voiceInputOrganizeEnabled = defaults.bool(forKey: Self.voiceInputOrganizeEnabledKey)
-        let storedTriggerRaw = defaults.string(forKey: Self.voiceInputTriggerKeyKey)
+        let storedTriggerRaw = defaults.string(forKey: Self.voiceInputTriggerKeyName)
         let trigger = VoiceTriggerKey.resolved(storedTriggerRaw)
         // 非法存量值落回右 Command 并写回自愈；键不存在时不凭空创建。
         if let storedTriggerRaw, storedTriggerRaw != trigger.rawValue {
-            defaults.set(trigger.rawValue, forKey: Self.voiceInputTriggerKeyKey)
+            defaults.set(trigger.rawValue, forKey: Self.voiceInputTriggerKeyName)
         }
         self.voiceInputTriggerKey = trigger
 
@@ -364,9 +364,9 @@ private struct SettingsView: View {
             Text(item.granted ? "已授权" : "未授权")
                 .font(.callout)
                 .foregroundStyle(item.granted ? Color.secondary : Color.orange)
-            if let actionTitle = item.actionTitle, let action = item.action {
+            if let actionTitle = item.actionTitle {
                 Button(actionTitle) {
-                    onVoiceInputPermissionAction(action)
+                    onVoiceInputPermissionAction(item.kind)
                 }
             }
         }
