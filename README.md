@@ -24,7 +24,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 - 偏好面板为每个 Provider 提供启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里；全部关闭时菜单栏显示 `—`。今日用量是全部会话的合并口径，**不受开关影响**（决策见 `docs/adr/0020-provider-enablement.md`）。
 - 偏好面板的「CommandCode 本地代理」开关：在 `127.0.0.1:48620` 运行本地反向代理，为发往 CommandCode Provider API 的请求按对话补上 `CommandCode-Session-Id`（值取自请求体里的 `prompt_cache_key` / `metadata.user_id`；已有头保留，取不到则原样透传），并托管 `~/.kimi-code/config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`。配额抓取继续直连记录的代理上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
 - 偏好面板的「Web 工具本地代理」开关：在 `127.0.0.1:48621` 运行本地代理，把 kimi-code 的 `WebSearch` / `FetchURL` 请求翻译成 DeepSeek Search / Fetch API，并托管 `~/.kimi-code/config.toml` 的 `[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url` 指向本机；鉴权头原样透传（凭据取自这两个段的 `api_key`）。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`（决策见 `docs/adr/0023-web-tools-local-proxy.md`）。
-- 偏好面板的「语音输入」：按住触发键（默认右 ⌘，可改选右 ⌥）说话，松开后把录音交给 DeepSeek 语音识别接口转写并写入当前聚焦输入框；屏幕底部居中显示录音浮层（录音中带计时 → 转写中 → 可选整理中 → 已上屏 / 失败原因），不展示文本，结束或失败约 1 秒后自动消失；开始与结束各响一个短提示音（沿用闪电说音色），录音中按 Esc 取消，120 秒自动结束。上屏用剪贴板 + ⌘V 并恢复剪贴板原内容；「识别后整理文本」默认关闭，开启后先用 `deepseek-flash` 去掉口语词、纠错与断句，整理失败回退原文；最终上屏文本去掉句末标点（保留句中与引号内非末尾标点）。录音与文本只在内存，不落盘、不留历史；转写失败不粘贴、不重试。需要麦克风与辅助功能权限（偏好 section 常驻显示状态与「去开启」），凭据取自 `[providers.DeepSeek]`（与 Provider 停用开关无关，ADR-0024）。
+- 偏好面板的「语音输入」：按住触发键（默认右 ⌘，可改选右 ⌥）说话，松开后把录音交给 DeepSeek 语音识别接口转写并写入当前聚焦输入框；屏幕底部居中显示录音浮层（录音中带计时 → 转写中 → 可选整理中 → 已上屏 / 失败原因），不展示文本，结束或失败约 1 秒后自动消失；开始与结束各响一个短提示音（沿用闪电说音色），录音中按 Esc 取消，120 秒自动结束。上屏用剪贴板 + ⌘V 并恢复剪贴板原内容；「识别后整理文本」默认关闭，开启后先用 `deepseek-flash` 去掉口语词、纠错与断句，整理失败回退原文；最终上屏文本去掉句末标点（保留句中与引号内非末尾标点）。录音自动跟随系统默认输入；若默认输入是蓝牙耳机则改用内置麦克风（输出仍走系统默认，避免把耳机切入 HFP 通话模式弹出音量提示框）。录音与文本只在内存，不落盘、不留历史；转写失败不粘贴、不重试。需要麦克风与辅助功能权限（偏好 section 常驻显示状态与「去开启」），凭据取自 `[providers.DeepSeek]`（与 Provider 停用开关无关，ADR-0024）。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`，解析到已停用的 Provider 时显示 `⚠︎停用`。下拉菜单给出可照抄去改配置的中文说明。
 
 ## 清理 session 文件
@@ -172,7 +172,7 @@ swift run kimi-companion --self-check
 - **runtime 覆盖不可见**：菜单栏展示的是用户显式选定的 Provider（或「自动」模式下 config 的默认模型对应的 Provider），不跟随会话内的临时模型切换。
 - **不做开机自启**：没有 LaunchAgent，也不写 `~/Library/LaunchAgents/*.plist`。
 - **仅本机 ad-hoc 签名**（固定指定要求为 bundle identifier，使麦克风 / 辅助功能授权跨重新构建保留；从旧签名切过来时需重新授权一次），未做 Developer ID 公证，不适合分发。
-- **蓝牙耳机同时作为麦克风时提示音走 HFP**：macOS 会把耳机从 A2DP 切到 HFP 通话模式（16 kHz 单声道、独立的 HFP 音量），提示音因此是单声道且可能弹出系统音量提示框；这是系统 / 蓝牙行为。
+- **蓝牙耳机作为默认输入时改用内置麦克风**：为避免 macOS 把耳机从 A2DP 切到 HFP 通话模式（16 kHz 单声道、独立的 HFP 音量、系统音量提示框），系统默认输入是蓝牙设备时录音会自动改用内置麦克风，输出仍走系统默认蓝牙耳机；没有内置输入设备时才会回退蓝牙输入并出现 HFP 现象。
 - **构建环境是 Command Line Tools only**：`xcodebuild` 不可用；SwiftUI 视图状态用 `ObservableObject` + `@ObservedObject`（`@State` 等宏展开的 property wrapper 在缺少 `libSwiftUIMacros.dylib` 的 CLT 环境下编不过）。
 - **日志时间戳依赖时钟**：系统时钟被回拨时，增量读取会丢弃全部游标状态并退化为一次全量重扫。
 - **清理不阻止 kimi-code 运行**：磁盘上没有可靠信号能判断一个会话是否正被打开着（`state.json` 没有 busy 字段、会话目录里没有锁文件），只能靠 30 分钟活跃保护缩小概率。检测到 Kimi Code 桌面端在运行时，预览里会给一行警告但不禁用「确定」；同时**跳过工作区注销与附件回收**（不写 `projects.json` / `file/index.json`、不删空 bucket / 空账本、不删 blob），退出 desktop 后再次清理即可。终端里的 CLI 检测不到。

@@ -872,6 +872,52 @@ extension SelfCheck {
             check("Voice.MenuBar.processingSymbol", VoiceMenuBarPresentation.symbolName(for: .processing) == "waveform")
         }
     }
+
+    // MARK: - 语音输入（ADR-0024）：录音设备选择 seam
+    static func section59(_ support: SelfCheckSupport) {
+        func check(_ name: String, _ cond: Bool) { support.check(name, cond) }
+        func device(_ id: UInt32, _ transport: VoiceInputDeviceCandidate.Transport,
+                    _ hasInput: Bool = true) -> VoiceInputDeviceCandidate {
+            VoiceInputDeviceCandidate(id: id, transport: transport, hasInput: hasInput)
+        }
+
+        check("Voice.Device.defaultNil", VoiceInputDeviceSelection.preferred(defaultID: nil, devices: []) == nil)
+        check("Voice.Device.defaultMissing",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 99,
+                devices: [device(88, .builtIn)]
+              ) == nil)
+        check("Voice.Device.followBuiltIn",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 88,
+                devices: [device(88, .builtIn), device(99, .bluetooth)]
+              ) == 88)
+        check("Voice.Device.followOther",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 42,
+                devices: [device(88, .builtIn), device(42, .other), device(99, .bluetooth)]
+              ) == 42)
+        check("Voice.Device.bluetoothFallsBackToBuiltIn",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 99,
+                devices: [device(88, .builtIn), device(99, .bluetooth)]
+              ) == 88)
+        check("Voice.Device.bluetoothIgnoresOutputOnlyBuiltIn",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 99,
+                devices: [device(81, .builtIn, false), device(99, .bluetooth)]
+              ) == 99)
+        check("Voice.Device.bluetoothNoBuiltInFallsBackToDefault",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 99,
+                devices: [device(42, .other), device(99, .bluetooth)]
+              ) == 99)
+        check("Voice.Device.ignoresDeviceWithoutInput",
+              VoiceInputDeviceSelection.preferred(
+                defaultID: 81,
+                devices: [device(81, .builtIn, false), device(88, .builtIn)]
+              ) == nil)
+    }
 }
 
 // MARK: - DeepSeek 客户端 seam 的 URLProtocol 替身

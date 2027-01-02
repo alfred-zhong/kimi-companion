@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -5,50 +6,122 @@ import Foundation
 enum VoiceRecorderError: Error {
     case noInput
     case converterUnavailable
+    case startFailed
 }
 
-/// 麦克风录音器：每轮按系统默认输入设备新建 `AVAudioEngine` 采集 → 转成 16 kHz 单声道 16 位 PCM（只在内存）→ 封 WAV。
-/// 不指定输入设备；录音期间系统默认输入设备变化时自动切到新的默认设备继续采集。
+/// 输入设备候选：用于按系统默认输入自动选择麦克风。
+struct VoiceInputDeviceCandidate: Equatable {
+    enum Transport: Equatable {
+        case builtIn
+        case bluetooth
+        case other
+    }
+
+    let id: AudioDeviceID
+    let transport: Transport
+    let hasInput: Bool
+}
+
+/// 输入设备选择规则：默认输入非蓝牙时跟随系统默认；默认输入是蓝牙耳机时改用内置麦克风，
+/// 避免把耳机从 A2DP 切到 HFP 通话模式（系统音量 HUD、单声道、提示音走低音量）。
+enum VoiceInputDeviceSelection {
+    static func preferred(defaultID: AudioDeviceID?, devices: [VoiceInputDeviceCandidate]) -> AudioDeviceID? {
+        guard let defaultID,
+              let fallback = devices.first(where: { $0.id == defaultID && $0.hasInput }) else { return nil }
+        guard fallback.transport == .bluetooth else { return fallback.id }
+        if let builtIn = devices.first(where: { $0.hasInput && $0.transport == .builtIn }) {
+            return builtIn.id
+        }
+        return fallback.id
+    }
+}
+
+/// 麦克风录音器：每轮按系统默认输入设备选择录音设备，并用只开输入的 HAL 音频单元采集 →
+/// 转成 16 kHz 单声道 16 位 PCM（只在内存）→ 封 WAV。
+/// 默认输入是蓝牙耳机时改用内置麦克风，输出设备不受影响；录音期间输入设备变化时自动重建采集。
 final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
+    private final class CaptureContext {
+        let token: Int
+        let inputFormat: AVAudioFormat
+        let converter: AVAudioConverter
+        let targetFormat: AVAudioFormat
+        weak var recorder: VoiceInputRecorder?
+
+        init(token: Int, inputFormat: AVAudioFormat, converter: AVAudioConverter,
+             targetFormat: AVAudioFormat, recorder: VoiceInputRecorder) {
+            self.token = token
+            self.inputFormat = inputFormat
+            self.converter = converter
+            self.targetFormat = targetFormat
+            self.recorder = recorder
+        }
+    }
+
     private let lock = NSLock()
     private var pcm = Data()
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
     private var captureToken = 0
-    private var engine: AVAudioEngine?
-    private var configObserver: NSObjectProtocol?
-    private var activeInputFormat: AVAudioFormat?
+    private var activeUnit: AudioUnit?
+    private var activeContext: CaptureContext?
+    private var activeDeviceID: AudioDeviceID?
     private var running = false
-    private var deviceListener: AudioObjectPropertyListenerBlock?
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private var devicesListener: AudioObjectPropertyListenerBlock?
 
     init() {
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleDefaultInputDeviceChanged()
+        let handler: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleHardwareChanged()
         }
-        deviceListener = listener
-        var address = Self.defaultInputAddress()
+        defaultInputListener = handler
+        devicesListener = handler
+        var inputAddress = Self.defaultInputAddress()
         AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
-            &address,
+            &inputAddress,
             DispatchQueue.main,
-            listener
+            handler
+        )
+        var devicesAddress = Self.devicesAddress()
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddress,
+            DispatchQueue.main,
+            handler
         )
     }
 
     deinit {
-        guard let deviceListener else { return }
-        var address = Self.defaultInputAddress()
-        AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            DispatchQueue.main,
-            deviceListener
-        )
+        cancel()
+        if let defaultInputListener {
+            var address = Self.defaultInputAddress()
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                DispatchQueue.main,
+                defaultInputListener
+            )
+        }
+        if let devicesListener {
+            var address = Self.devicesAddress()
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                DispatchQueue.main,
+                devicesListener
+            )
+        }
     }
 
     private static func defaultInputAddress() -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    private static func devicesAddress() -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -64,7 +137,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
     func stop() -> Data? {
         guard running else { return nil }
         running = false
-        teardownEngine()
+        teardownUnit()
         let snapshot: Data = lock.withLock {
             let data = pcm
             pcm = Data()
@@ -76,18 +149,70 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
 
     func cancel() {
         running = false
-        teardownEngine()
+        teardownUnit()
         lock.withLock {
             pcm = Data()
         }
     }
 
     private func beginCapture() throws {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+        let deviceID = try Self.selectedInputDeviceID()
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &description) else {
             throw VoiceRecorderError.noInput
+        }
+        var createdUnit: AudioUnit?
+        guard AudioComponentInstanceNew(component, &createdUnit) == noErr, let unit = createdUnit else {
+            throw VoiceRecorderError.noInput
+        }
+        func dispose(_ error: VoiceRecorderError) -> VoiceRecorderError {
+            AudioComponentInstanceDispose(unit)
+            return error
+        }
+
+        var enableInput: UInt32 = 1
+        var disableOutput: UInt32 = 0
+        guard AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+            &enableInput, UInt32(MemoryLayout<UInt32>.size)
+        ) == noErr else {
+            throw dispose(.noInput)
+        }
+        guard AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+            &disableOutput, UInt32(MemoryLayout<UInt32>.size)
+        ) == noErr else {
+            throw dispose(.noInput)
+        }
+        var device = deviceID
+        guard AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+            &device, UInt32(MemoryLayout<AudioDeviceID>.size)
+        ) == noErr else {
+            throw dispose(.noInput)
+        }
+
+        var nativeFormat = AudioStreamBasicDescription()
+        var nativeSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioUnitGetProperty(
+            unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1,
+            &nativeFormat, &nativeSize
+        ) == noErr,
+            nativeFormat.mSampleRate > 0, nativeFormat.mChannelsPerFrame > 0,
+            let inputFormat = AVAudioFormat(streamDescription: &nativeFormat) else {
+            throw dispose(.noInput)
+        }
+        guard AudioUnitSetProperty(
+            unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+            &nativeFormat, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        ) == noErr else {
+            throw dispose(.noInput)
         }
         guard let target = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
@@ -95,99 +220,114 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
             channels: 1,
             interleaved: true
         ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
-            throw VoiceRecorderError.converterUnavailable
+            throw dispose(.converterUnavailable)
         }
+
         let token = lock.withLock { () -> Int in
             captureToken += 1
-            self.converter = converter
-            self.targetFormat = target
             return captureToken
         }
-        input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.append(buffer, token: token)
+        let context = CaptureContext(
+            token: token,
+            inputFormat: inputFormat,
+            converter: converter,
+            targetFormat: target,
+            recorder: self
+        )
+        var callback = AURenderCallbackStruct(
+            inputProc: Self.inputCallback,
+            inputProcRefCon: Unmanaged.passUnretained(context).toOpaque()
+        )
+        guard AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0,
+            &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+        ) == noErr else {
+            throw dispose(.noInput)
         }
-        let observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: .main
-        ) { [weak self, weak engine] _ in
-            guard let self, let engine else { return }
-            self.handleEngineConfigurationChange(engine: engine)
-        }
-        self.configObserver = observer
-        self.activeInputFormat = inputFormat
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            NotificationCenter.default.removeObserver(observer)
-            configObserver = nil
-            activeInputFormat = nil
-            input.removeTap(onBus: 0)
-            lock.withLock {
-                if captureToken == token {
-                    captureToken += 1
-                    self.converter = nil
-                    targetFormat = nil
-                }
-            }
-            throw error
-        }
-        self.engine = engine
-    }
-
-    private func teardownEngine() {
-        if let configObserver {
-            NotificationCenter.default.removeObserver(configObserver)
-            self.configObserver = nil
-        }
-        activeInputFormat = nil
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            self.engine = nil
+        guard AudioUnitInitialize(unit) == noErr else {
+            throw dispose(.startFailed)
         }
         lock.withLock {
-            captureToken += 1
-            converter = nil
-            targetFormat = nil
+            activeUnit = unit
+            activeContext = context
+            activeDeviceID = deviceID
         }
-    }
-
-    private func handleDefaultInputDeviceChanged() {
-        restartCapture()
-    }
-
-    /// 引擎因输入设备变化（如蓝牙 A2DP / HFP 切换）被系统停掉或换格式时，用当前默认输入设备重建采集。
-    private func handleEngineConfigurationChange(engine: AVAudioEngine) {
-        guard running, self.engine === engine else { return }
-        if engine.isRunning, let activeInputFormat {
-            let current = engine.inputNode.outputFormat(forBus: 0)
-            if current.sampleRate == activeInputFormat.sampleRate,
-               current.channelCount == activeInputFormat.channelCount {
-                return
+        guard AudioOutputUnitStart(unit) == noErr else {
+            lock.withLock {
+                activeUnit = nil
+                activeContext = nil
+                activeDeviceID = nil
             }
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            throw VoiceRecorderError.startFailed
         }
+    }
+
+    private func teardownUnit() {
+        let unit: AudioUnit?
+        let context: CaptureContext?
+        lock.lock()
+        unit = activeUnit
+        context = activeContext
+        activeUnit = nil
+        activeContext = nil
+        activeDeviceID = nil
+        captureToken += 1
+        lock.unlock()
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+        }
+        _ = context
+    }
+
+    private func handleHardwareChanged() {
+        guard running else { return }
+        guard let preferred = try? Self.selectedInputDeviceID(), preferred != activeDeviceID else { return }
         restartCapture()
     }
 
     private func restartCapture() {
         guard running else { return }
-        teardownEngine()
+        teardownUnit()
         do {
             try beginCapture()
         } catch {
-            // 新默认输入设备暂不可用（如蓝牙耳机正在切换模式）：保留已录内容，本轮按已有数据结束。
+            // 新输入设备暂不可用：保留已录内容，本轮按已有数据结束。
         }
     }
 
-    private func append(_ buffer: AVAudioPCMBuffer, token: Int) {
+    private static let inputCallback: AURenderCallback = { refCon, _, timeStamp, bus, frames, _ in
+        let context = Unmanaged<CaptureContext>.fromOpaque(refCon).takeUnretainedValue()
+        context.recorder?.handleInput(context, timestamp: timeStamp, bus: bus, frames: frames)
+        return noErr
+    }
+
+    private func handleInput(
+        _ context: CaptureContext,
+        timestamp: UnsafePointer<AudioTimeStamp>,
+        bus: UInt32,
+        frames: AVAudioFrameCount
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        guard token == captureToken, let converter, let targetFormat else { return }
-        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        guard context === activeContext, let unit = activeUnit else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: context.inputFormat, frameCapacity: frames) else { return }
+        buffer.frameLength = frames
+        let status = AudioUnitRender(unit, nil, timestamp, bus, frames, buffer.mutableAudioBufferList)
+        guard status == noErr else { return }
+        buffer.frameLength = frames
+        appendLocked(buffer, context: context)
+    }
+
+    private func appendLocked(_ buffer: AVAudioPCMBuffer, context: CaptureContext) {
+        guard context.token == captureToken else { return }
+        let ratio = context.targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-        guard capacity > 0, let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+        guard capacity > 0,
+              let output = AVAudioPCMBuffer(pcmFormat: context.targetFormat, frameCapacity: capacity) else {
             return
         }
         var supplied = false
@@ -201,7 +341,7 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
             return buffer
         }
         var conversionError: NSError?
-        let status = converter.convert(to: output, error: &conversionError, withInputFrom: inputBlock)
+        let status = context.converter.convert(to: output, error: &conversionError, withInputFrom: inputBlock)
         guard conversionError == nil, status != .error, output.frameLength > 0,
               let channel = output.int16ChannelData?[0] else { return }
         let maxBytes = Int(VoiceAudio.maxDurationSeconds * VoiceAudio.sampleRate) * 2
@@ -209,5 +349,76 @@ final class VoiceInputRecorder: VoiceAudioRecording, @unchecked Sendable {
         guard remaining > 0 else { return }
         let byteCount = min(Int(output.frameLength) * 2, remaining)
         pcm.append(UnsafeRawPointer(channel).assumingMemoryBound(to: UInt8.self), count: byteCount)
+    }
+
+    private static func selectedInputDeviceID() throws -> AudioDeviceID {
+        let defaultID = defaultInputDeviceID()
+        let devices = inputDeviceCandidates()
+        guard let selected = VoiceInputDeviceSelection.preferred(defaultID: defaultID, devices: devices) else {
+            throw VoiceRecorderError.noInput
+        }
+        return selected
+    }
+
+    private static func defaultInputDeviceID() -> AudioDeviceID? {
+        var address = defaultInputAddress()
+        var deviceID: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
+        ) == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
+    }
+
+    private static func inputDeviceCandidates() -> [VoiceInputDeviceCandidate] {
+        var address = devicesAddress()
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size
+        ) == noErr, size > 0 else { return [] }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids
+        ) == noErr else { return [] }
+        return ids.map { id in
+            VoiceInputDeviceCandidate(
+                id: id,
+                transport: transport(for: id),
+                hasInput: hasInput(id)
+            )
+        }
+    }
+
+    private static func transport(for deviceID: AudioDeviceID) -> VoiceInputDeviceCandidate.Transport {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport) == noErr else {
+            return .other
+        }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return .builtIn
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return .bluetooth
+        default:
+            return .other
+        }
+    }
+
+    private static func hasInput(_ deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr else { return false }
+        return size > 0
     }
 }
