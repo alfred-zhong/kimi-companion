@@ -65,8 +65,11 @@ final class VoiceInputOverlayPresenter {
         titleLabel.stringValue = VoiceOverlayPresentation.title(for: newState.stage)
         let showsTimer = VoiceOverlayPresentation.showsTimer(for: newState.stage)
         timerLabel.isHidden = !showsTimer
-        layoutLabels(showsTimer: showsTimer)
+        if showsTimer {
+            timerLabel.stringValue = VoiceOverlayPresentation.timerText(elapsed: 0)
+        }
         updateTimer()
+        layoutLabels(showsTimer: showsTimer)
         positionPanel()
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -79,14 +82,18 @@ final class VoiceInputOverlayPresenter {
     }
 
     private func layoutLabels(showsTimer: Bool) {
-        let height: CGFloat = 20
+        let titleWidth = ceil(titleLabel.cell?.cellSize.width ?? 0)
+        let height = ceil(max(titleLabel.cell?.cellSize.height ?? 0, timerLabel.cell?.cellSize.height ?? 0))
         let y = (Self.size.height - height) / 2
-        if showsTimer {
-            titleLabel.frame = NSRect(x: 16, y: y, width: 84, height: height)
-            timerLabel.frame = NSRect(x: 100, y: y, width: 56, height: height)
-        } else {
+        guard showsTimer else {
             titleLabel.frame = NSRect(x: 12, y: y, width: Self.size.width - 24, height: height)
+            return
         }
+        let spacing: CGFloat = 4
+        let timerWidth = ceil(timerLabel.cell?.cellSize.width ?? 0)
+        let startX = (Self.size.width - titleWidth - spacing - timerWidth) / 2
+        titleLabel.frame = NSRect(x: startX, y: y, width: titleWidth, height: height)
+        timerLabel.frame = NSRect(x: startX + titleWidth + spacing, y: y, width: timerWidth, height: height)
     }
 
     private func positionPanel() {
