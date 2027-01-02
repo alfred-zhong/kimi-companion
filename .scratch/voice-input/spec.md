@@ -15,6 +15,7 @@ Status: ready-for-agent
 - 录音确认开始时与松开结束时各播放一个短提示音（闪电说同款音色）；误触取消、转写、整理、失败都静默。
 - 偏好设置新增「语音输入」section：启用开关、触发键选择、识别后「整理」开关（默认关闭）；常驻显示麦克风与辅助功能两项权限状态及「去开启」按钮；缺权限或 DeepSeek 凭据不可用时禁止启用并说明原因。
 - 「整理」开启时，转写文本先经 DeepSeek 的 `deepseek-flash` 去掉口语赘词、纠错、断句，再上屏；整理失败时回退为原文上屏。
+- 最终上屏文本去掉句末标点（保留句中与引号内非末尾标点），无论是否经过整理。
 - 上屏用剪贴板 + 模拟 ⌘V，随后恢复剪贴板原内容。录音和文本只在内存里，失败不粘贴、不重试，不留历史。
 
 ## User Stories
@@ -46,7 +47,7 @@ Status: ready-for-agent
 25. As a user, I want a failed 转写 to paste nothing, discard the audio and not retry, so that errors never produce surprise text or hidden uploads.
 26. As a user, I want the overlay to show a short Chinese failure reason (such as 无网络, 鉴权失败, 超时), so that I know why nothing was pasted.
 27. As a user, I want any press of the trigger key while 转写 or 整理 is still running to be ignored, so that the same text isn't pasted twice.
-28. As a user, I want the 转写 text inserted as-is when 整理 is off, with no rewriting, so that what I said is what lands.
+28. As a user, I want the 转写 text inserted as-is when 整理 is off, except trimming whitespace and trailing punctuation, so that what I said is what lands.
 29. As a user, I want a 「语音输入」 section in Preferences with an enable switch, trigger-key selector and 整理 switch, so that all voice settings live in one place.
 30. As a user, I want voice input settings stored in UserDefaults, so that they survive restarts and `config.toml` is not modified.
 31. As a user, I want the Preferences section to always show microphone and accessibility permission status with a 「去开启」 button for whichever is missing, so that I can fix permissions without guessing.
@@ -71,6 +72,7 @@ Status: ready-for-agent
 50. As a user, I want settings changes (enable, trigger key, 整理 switch) to take effect immediately without restarting, so that I can tune without relaunching.
 51. As a user, I want the app to not log or store my audio, transcript or clipboard contents, so that nothing sensitive is written anywhere.
 52. As a user, I want voice input to show a clear failure reason and paste nothing when the DeepSeek credential becomes unavailable at runtime, so that I know to fix `config.toml`.
+53. As a user, I want the final inserted text to have no trailing punctuation mark, so that I can keep typing naturally after dictation.
 
 ## Implementation Decisions
 
@@ -92,7 +94,7 @@ Status: ready-for-agent
 - **已上屏** / **失败原因**：显示约 1 秒后自动消失；失败文案为中文短句，映射见下。
 - 转写或整理进行中再次按住触发键：直接忽略，不打断当前阶段，不排队。
 - 录音到达 120 秒上限：自动结束录音并按松开流程进入转写。
-- 转写结果去除首尾空白后为空：视为失败（不粘贴、不重试、显示失败原因）。
+- 转写结果去除首尾空白并去掉句末标点后为空：视为失败（不粘贴、不重试、显示失败原因）。
 - 设置变更立即生效：关闭启用开关后触发键不再响应；改触发键后旧键立即失效；关闭整理后下一次语音输入跳过整理。
 
 ### 触发键
@@ -131,13 +133,13 @@ Status: ready-for-agent
 
 - 偏好开关「识别后整理文本」，默认关闭，键名与默认值由 `SettingsStore` 管理，键不存在时不写盘。
 - 整理开启且转写非空时，调用 DeepSeek Responses 接口（与 `[providers.DeepSeek]` 的 `type = "openai_responses"` 一致），模型固定 `deepseek-flash`，Bearer 同 `api_key`，非流式，输入为系统提示 + 转写文本。
-- 提示目标：去掉口语赘词、纠正口误/错字、断句并补标点，保持原意，不扩写、不翻译、不解释；只取最终文本。
+- 提示目标：去掉口语赘词、纠正口误/错字、断句并在句中补标点（句末不加标点），保持原意，不扩写、不翻译、不解释；只取最终文本。
 - 整理失败（网络/状态码/解析/空结果）不展示失败态：**回退为原文上屏**，浮层从「整理中」转「已上屏」。
 - 不做模型选择器、不做提示词/词典/风格配置。
 
 ### 上屏
 
-- 最终文本确定后：保存当前剪贴板内容 → 写入最终文本 → 模拟 ⌘V 粘贴到当前聚焦应用 → 恢复先前剪贴板内容。
+- 最终文本确定后：去首尾空白并去掉句末标点（含末尾闭合引号/括号内的句末标点，保留句中与引号内非末尾标点），再保存当前剪贴板内容 → 写入最终文本 → 模拟 ⌘V 粘贴到当前聚焦应用 → 恢复先前剪贴板内容。
 - 只粘贴一次；失败终态不触摸剪贴板、不粘贴。
 - 整理开启时，粘贴发生在整理完成（或回退）之后。
 - 不读取、不上传剪贴板内容，只为恢复而暂存。
@@ -170,7 +172,7 @@ Status: ready-for-agent
 - 真实系统边界（`AVAudioEngine`、全局修饰键监听、`CGEvent` 模拟 ⌘V、剪贴板读写、音频播放、`NSPanel` 展示、真实网络）只各有一层薄适配器；自检用替身覆盖其上层逻辑，不验证这些系统边界的真实行为。
 - Seams（按最高层优先，共三个）：
   1. **语音输入编排 seam**：以真实协调者为被测对象，注入替身触发事件源、录音器（返回 WAV 数据或失败）、转写端口、整理端口、上屏端口（记录粘贴文本与剪贴板恢复调用）、提示音端口、浮层观察者与可控时钟。
-     - 覆盖：误触（<200ms、期间按其他键）无提示音/无请求/无上屏；确认（≥200ms）播开始音并进入录音中；松开播结束音并进入转写中；转写成功后上屏；整理关闭时不出现整理中、粘贴原文；整理开启时出现整理中并粘贴整理文本；整理失败回退原文；转写失败不粘贴不重试并显示原因；120 秒上限自动结束转写；录音中按 Esc 取消丢弃且静默；转写/整理中重入被忽略；已上屏/失败约 1 秒后回 idle；启用关闭时触发键无响应；不支持/无效触发键值回退右 Command；凭据不可用时触发显示原因且不粘贴；上屏后调用剪贴板恢复；全程不暴露文件依赖（不写盘）。
+     - 覆盖：误触（<200ms、期间按其他键）无提示音/无请求/无上屏；确认（≥200ms）播开始音并进入录音中；松开播结束音并进入转写中；转写成功后上屏；整理关闭时不出现整理中、粘贴原文；整理开启时出现整理中并粘贴整理文本；整理失败回退原文；最终文本去掉句末标点（含引号内末尾标点，仅标点视为空）；转写失败不粘贴不重试并显示原因；120 秒上限自动结束转写；录音中按 Esc 取消丢弃且静默；转写/整理中重入被忽略；已上屏/失败约 1 秒后回 idle；启用关闭时触发键无响应；不支持/无效触发键值回退右 Command；凭据不可用时触发显示原因且不粘贴；上屏后调用剪贴板恢复；全程不暴露文件依赖（不写盘）。
      - 先例：`RefreshController` 用 Fake 源驱动的 tick 状态机测试；CommandCode / Web 工具代理协调器用 Fake 上游与替身测试开关对账。
   2. **DeepSeek 边界 seam**：
      - WAV 编码纯函数：从 16 kHz 单声道 PCM 采样生成 16 位 PCM WAV，校验 RIFF/WAVE 头、声道、位深、采样率、数据长度与 120 秒/8 MiB 约束边界。

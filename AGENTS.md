@@ -20,7 +20,7 @@ macOS 13+ 菜单栏常驻 app：展示 kimi-code desktop 所用第三方 Provide
 ## 构建与测试
 
 ```bash
-make build   # swift build + 拼 .app + ad-hoc 签名
+make build   # swift build + 拼 .app + ad-hoc 签名（固定指定要求，权限跨构建保留）
 make run
 make test    # swift run kimi-companion --self-check（必跑）
 ```

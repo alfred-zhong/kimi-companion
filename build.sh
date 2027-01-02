@@ -34,8 +34,14 @@ for f in Resources/*.png Resources/*.icns; do
 done
 shopt -u nullglob
 
-echo "==> ad-hoc 签名"
-codesign --force --deep --sign - "${APP_DIR}"
+echo "==> ad-hoc 签名（固定指定要求，权限跨构建保留）"
+APP_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist")"
+if [ -z "${APP_BUNDLE_ID}" ]; then
+    echo "错误: Info.plist 缺少 CFBundleIdentifier" >&2
+    exit 1
+fi
+codesign --force --sign - --requirements "=designated => identifier \"${APP_BUNDLE_ID}\"" "${APP_DIR}"
+codesign --verify --deep --strict -R="identifier \"${APP_BUNDLE_ID}\"" "${APP_DIR}"
 
 echo "    启动: open ${APP_DIR}"
 echo "    调试: ${APP_DIR}/Contents/MacOS/${APP_NAME}"

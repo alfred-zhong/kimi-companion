@@ -185,7 +185,7 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         case .failure(let failure):
             beginFailure(failure)
         case .success(let raw):
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = Self.finalizedText(raw)
             guard !text.isEmpty else {
                 beginFailure(.emptyTranscription)
                 return
@@ -198,8 +198,8 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
                     let finalText: String
                     switch organizeResult {
                     case .success(let organized):
-                        let trimmed = organized.trimmingCharacters(in: .whitespacesAndNewlines)
-                        finalText = trimmed.isEmpty ? text : trimmed
+                        let finalized = Self.finalizedText(organized)
+                        finalText = finalized.isEmpty ? text : finalized
                     case .failure:
                         finalText = text
                     }
@@ -210,6 +210,34 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
             }
         }
     }
+
+    /// 上屏前收尾：去首尾空白并去掉句末标点（含末尾闭合引号/括号内的句末标点，保留句中与引号内非末尾标点）。
+    static func finalizedText(_ text: String) -> String {
+        var chars = Array(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        var closing: [Character] = []
+        while true {
+            while let last = chars.last, last.isWhitespace {
+                chars.removeLast()
+            }
+            guard let last = chars.last else { break }
+            if trailingClosers.contains(last) {
+                closing.append(chars.removeLast())
+            } else if trailingPunctuation.contains(last) {
+                chars.removeLast()
+            } else {
+                break
+            }
+        }
+        return String(chars) + String(closing.reversed())
+    }
+
+    private static let trailingPunctuation: Set<Character> = [
+        "。", "．", ".", "！", "!", "？", "?", "；", ";", "，", ",", "、", "：", ":", "…"
+    ]
+
+    private static let trailingClosers: Set<Character> = [
+        "”", "’", "」", "』", "）", ")", "】", "》", "〉", "]", "\""
+    ]
 
     private func completeInsertion(_ text: String) {
         ports.insertText(text)

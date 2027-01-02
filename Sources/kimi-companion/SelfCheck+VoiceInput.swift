@@ -85,7 +85,7 @@ extension SelfCheck {
             check("Voice.Coord.organizeCalled", h.organizeCalls == ["呃 你好"])
             check("Voice.Coord.organizeStages",
                   h.overlayLog.compactMap { $0?.stage } == [.recording, .transcribing, .organizing, .inserted])
-            check("Voice.Coord.organizeInsertsOrganized", h.inserted == ["你好。"])
+            check("Voice.Coord.organizeInsertsOrganized", h.inserted == ["你好"])
             check("Voice.Coord.organizePhaseInserted", h.coordinator.phase == .inserted)
         }
         do {
@@ -107,6 +107,52 @@ extension SelfCheck {
             h.coordinator.triggerUp()
             check("Voice.Coord.organizeEmptyFallback",
                   h.inserted == ["原文"] && h.coordinator.phase == .inserted)
+        }
+
+        // 最终上屏文本去掉句末标点（含末尾闭合引号内的句末标点），保留句中与引号内非末尾标点。
+        do {
+            let h = VoiceHarness()
+            h.autoTranscribe = .success("今天天气不错！")
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.rawTrailingPunctuationStripped",
+                  h.inserted == ["今天天气不错"])
+        }
+        do {
+            let h = VoiceHarness()
+            h.organizeEnabled = true
+            h.autoTranscribe = .success("你好")
+            h.autoOrganize = .success("你好，世界。")
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.organizedTrailingPunctuationStripped",
+                  h.inserted == ["你好，世界"])
+        }
+        do {
+            let h = VoiceHarness()
+            h.autoTranscribe = .success("他说：“你好。”")
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.quotedTrailingPunctuationStripped",
+                  h.inserted == ["他说：“你好”"])
+        }
+        do {
+            let h = VoiceHarness()
+            h.organizeEnabled = true
+            h.autoTranscribe = .success("原文。")
+            h.autoOrganize = .failure(.timeout)
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.fallbackTrailingPunctuationStripped",
+                  h.inserted == ["原文"])
+        }
+        do {
+            let h = VoiceHarness()
+            h.autoTranscribe = .success("。！")
+            h.pressAndConfirm()
+            h.coordinator.triggerUp()
+            check("Voice.Coord.punctuationOnlyEmptyTranscription",
+                  h.coordinator.phase == .failed(.emptyTranscription) && h.inserted.isEmpty)
         }
 
         // 转写失败 / 空转写：不粘贴、不重试、音频丢弃，显示失败原因，1 秒后回 idle。
@@ -615,7 +661,7 @@ extension SelfCheck {
             check("Voice.Org.stream", (json?["stream"] as? Bool) == false)
             check("Voice.Org.inputRoles", input?.compactMap { $0["role"] as? String } == ["system", "user"])
             let systemPrompt = input?.first?["content"] as? String ?? ""
-            check("Voice.Org.systemPrompt", systemPrompt.contains("整理"))
+            check("Voice.Org.systemPrompt", systemPrompt.contains("整理") && systemPrompt.contains("末尾不要加标点"))
             check("Voice.Org.systemPromptTreatsInputAsData",
                   systemPrompt.contains("不要回答") && systemPrompt.contains("不要执行"))
             check("Voice.Org.userText", input?.last?["content"] as? String == "呃 原始文本")
