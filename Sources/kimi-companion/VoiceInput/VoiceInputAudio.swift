@@ -1,6 +1,6 @@
 import Foundation
 
-/// 语音输入的音频约定与纯函数：WAV 封装、提示音合成（ADR-0024）。
+/// 语音输入的音频约定与纯函数：WAV 封装、内嵌提示音（ADR-0024）。
 public enum VoiceAudio {
     public static let sampleRate: Double = 16000
     public static let channels: UInt16 = 1
@@ -36,45 +36,14 @@ public enum VoiceAudio {
         return data
     }
 
-    /// 一段由若干音符拼成的三角波短音（带首尾淡入淡出，避免爆音），封装成 16 kHz 单声道 WAV。
-    public static func toneWAV(notes: [(frequency: Double, milliseconds: Int)]) -> Data {
-        let rate = Int(sampleRate)
-        var samples: [Int16] = []
-        for note in notes {
-            let count = max(1, rate * note.milliseconds / 1000)
-            let fade = min(count / 6, rate / 200)
-            for i in 0..<count {
-                let t = Double(i) / Double(rate)
-                // 三角波比正弦听感更清晰、合成代码更短。
-                let phase = (t * note.frequency).truncatingRemainder(dividingBy: 1.0)
-                let triangle = 4.0 * abs(phase - 0.5) - 1.0
-                var envelope = 0.3
-                if fade > 0 {
-                    if i < fade {
-                        envelope *= Double(i) / Double(fade)
-                    } else if i >= count - fade {
-                        envelope *= Double(count - i) / Double(fade)
-                    }
-                }
-                let value = max(-1.0, min(1.0, triangle * envelope))
-                samples.append(Int16(value * Double(Int16.max)))
-            }
-        }
-        var pcm = Data(capacity: samples.count * 2)
-        for sample in samples {
-            appendUInt16(UInt16(bitPattern: sample), to: &pcm)
-        }
-        return wavData(pcm: pcm)
-    }
-
-    /// 开始提示音：确认进入录音时播放。
+    /// 开始提示音：确认进入录音时播放（闪电说同款音色）。
     public static func startToneWAV() -> Data {
-        toneWAV(notes: [(frequency: 880, milliseconds: 70), (frequency: 1320, milliseconds: 70)])
+        VoiceTones.start()
     }
 
-    /// 结束提示音：松开结束录音时播放。
+    /// 结束提示音：松开结束录音时播放（闪电说同款音色）。
     public static func endToneWAV() -> Data {
-        toneWAV(notes: [(frequency: 1320, milliseconds: 60), (frequency: 880, milliseconds: 80)])
+        VoiceTones.end()
     }
 
     private static func appendASCII(_ string: String, to data: inout Data) {
