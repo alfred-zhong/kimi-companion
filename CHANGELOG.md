@@ -4,6 +4,7 @@
 
 ### 新增特性
 
+- 偏好设置新增「Web 工具本地代理」：在本机 `127.0.0.1:48621` 运行本地代理，把 kimi-code 的 `WebSearch` / `FetchURL` 请求翻译成 DeepSeek Search / Fetch API（search 结果用 DeepSeek 的长摘要填 `snippet`，fetch 结果拼成 markdown 文本），并托管 `config.toml` 的 `[services.moonshot_search]` 与 `[services.moonshot_fetch]` 的 `base_url` 指向本机；`Authorization` 原样透传（服务端凭据取自这两个段的 `api_key`）。开启时记录原服务地址并提示保持 kimi-companion 运行，关闭或启动对账失败会还原配置、不留指向本机的地址；上游错误状态码与错误体原样透传（决策见 `docs/adr/0023-web-tools-local-proxy.md`）。
 - 新增用量热力图：菜单用量块末尾打开独立窗口，以 53 周 × 7 天（周日起始）方格展示过去一年每日 token 总量，悬停即时显示 GitHub 风格深色提示并描边悬停格；网格下方附按月汇总的柱状图（柱高相对最大月线性映射，当月半透明，悬停显示该月请求次数 / 输入 / 输出 / 缓存读取 / 命中率明细），`Less … More` 图例从右下移到网格下方右对齐；每个刷新周期的今日用量与手动「全量扫描」读全部历史日志的结果都按日逐字段取较大值合并进本机每日用量存档（UserDefaults 单键，保留一年可见窗口），清理 session 后已归档日期不缩水；不做启动 / 跨零点自动扫描（决策见 `docs/adr/0022-usage-heatmap-history-archive.md`）。
 - 偏好设置新增「CommandCode 本地代理」：在本机 `127.0.0.1:48620` 运行反向代理，为发往 CommandCode 的请求按对话补上 `CommandCode-Session-Id`（取 kimi-code 请求体里的对话标识；已有头保留，取不到或不合法则原样透传），并托管 `config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启时记录原上游并提示保持 kimi-companion 运行，关闭时还原配置；启动对账失败会还原 / 不留指向本机的地址并弹窗说明；CommandCode 配额抓取继续直连记录的原上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
 - 偏好设置新增每个 Provider 的启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查，下拉菜单 section 与「菜单栏显示」条目一并消失；全部关闭时菜单栏显示 `—`。停用只影响余额侧，今日用量仍是全部会话的合并口径。关掉当前展示的 Provider 会自动改选第一个仍启用的；「自动」解析到停用项时显示 `⚠︎停用`，不换源（决策见 `docs/adr/0020-provider-enablement.md`）。

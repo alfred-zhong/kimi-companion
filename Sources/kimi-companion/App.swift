@@ -24,6 +24,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sleepGuard: SleepGuard?
     private var settingsStore: SettingsStore?
     private var proxyCoordinator: CommandCodeProxyCoordinator?
+    private var webToolsProxyCoordinator: WebToolsProxyCoordinator?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -40,6 +41,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let startupProxyAlert = MainActor.assumeIsolated { () -> CommandCodeProxyCoordinator.Alert? in
             let coordinator = CommandCodeProxyCoordinator(store: settings)
             self.proxyCoordinator = coordinator
+            coordinator.onRuntimeAlert = { alert in
+                CommandCodeProxyAlertPresenter.present(alert)
+            }
+            return coordinator.reconcileOnLaunch()
+        }
+        let startupWebToolsAlert = MainActor.assumeIsolated { () -> WebToolsProxyCoordinator.Alert? in
+            let coordinator = WebToolsProxyCoordinator(store: settings)
+            self.webToolsProxyCoordinator = coordinator
             coordinator.onRuntimeAlert = { alert in
                 CommandCodeProxyAlertPresenter.present(alert)
             }
@@ -119,6 +128,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         CommandCodeProxyAlertPresenter.present(alert)
                     }
                 }
+            },
+            onWebToolsProxyToggle: { [weak webToolsProxyCoordinator] enabled in
+                MainActor.assumeIsolated {
+                    let alert = enabled
+                        ? webToolsProxyCoordinator?.enableFromUI()
+                        : webToolsProxyCoordinator?.disableFromUI()
+                    if let alert {
+                        CommandCodeProxyAlertPresenter.present(alert)
+                    }
+                }
             }
         )
         self.settingsController = settingsCtrl
@@ -157,6 +176,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let startupProxyAlert {
             MainActor.assumeIsolated {
                 CommandCodeProxyAlertPresenter.present(startupProxyAlert)
+            }
+        }
+        if let startupWebToolsAlert {
+            MainActor.assumeIsolated {
+                CommandCodeProxyAlertPresenter.present(startupWebToolsAlert)
             }
         }
     }

@@ -4,9 +4,17 @@ import AppKit
 @MainActor
 enum CommandCodeProxyAlertPresenter {
     static func present(_ content: CommandCodeProxyCoordinator.Alert) {
+        show(title: content.title, info: content.info)
+    }
+
+    static func present(_ content: WebToolsProxyCoordinator.Alert) {
+        show(title: content.title, info: content.info)
+    }
+
+    private static func show(title: String, info: String) {
         let alert = NSAlert()
-        alert.messageText = content.title
-        alert.informativeText = content.info
+        alert.messageText = title
+        alert.informativeText = info
         alert.alertStyle = .informational
         alert.addButton(withTitle: "好")
         CleanupAlertPresenter.positionWindow(alert)

@@ -14,6 +14,9 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// CommandCode 本地代理开关与原上游记录（ADR-0021）。
     static let commandCodeProxyEnabledKey = "commandCodeProxyEnabled"
     static let commandCodeProxyUpstreamKey = "commandCodeProxyUpstreamBaseURL"
+    /// Web 工具本地代理开关与原服务地址记录（ADR-0023）。
+    static let webToolsProxyEnabledKey = "webToolsProxyEnabled"
+    static let webToolsProxyUpstreamsKey = "webToolsProxyUpstreams"
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
     public static let defaultCleanupKeepCount = 3
@@ -92,6 +95,33 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// 偏好面板里开关旁的运行状态 / 失败说明；不持久化。
     @Published public var commandCodeProxyStatus: String?
 
+    /// Web 工具本地代理开关（ADR-0023）；默认关闭，键不存在时不写盘。
+    @Published public var webToolsProxyEnabled: Bool {
+        didSet { defaults.set(webToolsProxyEnabled, forKey: Self.webToolsProxyEnabledKey) }
+    }
+
+    /// 偏好面板里 Web 工具本地代理开关旁的运行状态 / 失败说明；不持久化。
+    @Published public var webToolsProxyStatus: String?
+
+    /// 开启代理时记录的原 search / fetch 服务地址（ADR-0023）。刻意不是 `@Published`。
+    public var webToolsProxyUpstreams: WebToolsProxyConfigurator.Upstreams? {
+        get {
+            guard let search = defaults.string(forKey: Self.webToolsProxyUpstreamsKey + ".search"),
+                  let fetch = defaults.string(forKey: Self.webToolsProxyUpstreamsKey + ".fetch")
+            else { return nil }
+            return .init(search: search, fetch: fetch)
+        }
+        set {
+            if let newValue {
+                defaults.set(newValue.search, forKey: Self.webToolsProxyUpstreamsKey + ".search")
+                defaults.set(newValue.fetch, forKey: Self.webToolsProxyUpstreamsKey + ".fetch")
+            } else {
+                defaults.removeObject(forKey: Self.webToolsProxyUpstreamsKey + ".search")
+                defaults.removeObject(forKey: Self.webToolsProxyUpstreamsKey + ".fetch")
+            }
+        }
+    }
+
     /// 开启代理时记录的**代理上游**（ADR-0021）。刻意不是 `@Published`：
     /// 只在开启 / 关闭与 LiveBalanceSource 读取时使用。
     public var commandCodeProxyUpstreamBaseURL: String? {
@@ -131,6 +161,7 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         // 键不存在时默认关闭自动，且不凭空写盘（与 provider 键同款纪律）。
         self.autoEnabled = defaults.bool(forKey: Self.autoKey)
         self.commandCodeProxyEnabled = defaults.bool(forKey: Self.commandCodeProxyEnabledKey)
+        self.webToolsProxyEnabled = defaults.bool(forKey: Self.webToolsProxyEnabledKey)
 
         // 停用集合：缺省为空 = 全启用；未知 rawValue / 已不在 supported 里的值读取时忽略，
         // 但初始化不写盘——沿用「键不存在时不自愈」的纪律，等用户动开关时再收敛。
@@ -177,16 +208,19 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let onIntervalChange: (RefreshInterval) -> Void
     private let onProvidersChange: () -> Void
     private let onCommandCodeProxyToggle: (Bool) -> Void
+    private let onWebToolsProxyToggle: (Bool) -> Void
     private weak var statusBar: StatusBarController?
 
     public init(
         onIntervalChange: @escaping (RefreshInterval) -> Void,
         onProvidersChange: @escaping () -> Void = {},
-        onCommandCodeProxyToggle: @escaping (Bool) -> Void = { _ in }
+        onCommandCodeProxyToggle: @escaping (Bool) -> Void = { _ in },
+        onWebToolsProxyToggle: @escaping (Bool) -> Void = { _ in }
     ) {
         self.onIntervalChange = onIntervalChange
         self.onProvidersChange = onProvidersChange
         self.onCommandCodeProxyToggle = onCommandCodeProxyToggle
+        self.onWebToolsProxyToggle = onWebToolsProxyToggle
     }
 
     public func attachStatusBar(_ bar: StatusBarController) {
@@ -210,6 +244,9 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             },
             onCommandCodeProxyToggle: { [weak self] enabled in
                 self?.onCommandCodeProxyToggle(enabled)
+            },
+            onWebToolsProxyToggle: { [weak self] enabled in
+                self?.onWebToolsProxyToggle(enabled)
             }
         )
         let host = NSHostingController(rootView: view)
@@ -246,11 +283,19 @@ private struct SettingsView: View {
     let onIntervalChange: (RefreshInterval) -> Void
     let onProvidersChange: () -> Void
     let onCommandCodeProxyToggle: (Bool) -> Void
+    let onWebToolsProxyToggle: (Bool) -> Void
 
     private func commandCodeProxyBinding() -> Binding<Bool> {
         Binding(
             get: { store.commandCodeProxyEnabled },
             set: { newValue in onCommandCodeProxyToggle(newValue) }
+        )
+    }
+
+    private func webToolsProxyBinding() -> Binding<Bool> {
+        Binding(
+            get: { store.webToolsProxyEnabled },
+            set: { newValue in onWebToolsProxyToggle(newValue) }
         )
     }
 
@@ -322,6 +367,26 @@ private struct SettingsView: View {
                 SettingsSectionHeader(
                     title: "CommandCode 本地代理",
                     description: "在 127.0.0.1:48620 运行本地反向代理，为发往 CommandCode 的请求补上每对话的 CommandCode-Session-Id，并托管 config.toml 的 base_url。开启期间请保持 kimi-companion 运行；关闭会把 base_url 还原；若 Kimi Code 未生效请重启 Kimi Code。"
+                )
+            }
+            Section {
+                LabeledContent {
+                    Toggle("启用 Web 工具本地代理", isOn: webToolsProxyBinding())
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                } label: {
+                    Text("启用 Web 工具本地代理")
+                }
+                if let status = store.webToolsProxyStatus, !status.isEmpty {
+                    Text(status)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: {
+                SettingsSectionHeader(
+                    title: "Web 工具本地代理",
+                    description: "在 127.0.0.1:48621 运行本地代理，把 kimi-code 的 WebSearch / FetchURL 请求翻译成 DeepSeek Search / Fetch API，并托管 config.toml 的 [services.moonshot_search] 与 [services.moonshot_fetch] 的 base_url。开启期间请保持 kimi-companion 运行；服务端凭据取自这两个段的 api_key；关闭会把 base_url 还原；若 Kimi Code 未生效请重启 Kimi Code。"
                 )
             }
             Section {

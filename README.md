@@ -23,6 +23,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 - 自动定时刷新，默认 60s，可在偏好面板调为 30 / 60 / 120s；每次刷新实时查询 Provider 并**增量**读取会话日志，无磁盘缓存。
 - 偏好面板为每个 Provider 提供启用开关：关闭后不再抓取它的余额 / 配额、不做凭据检查、不出现在下拉菜单与「菜单栏显示」里；全部关闭时菜单栏显示 `—`。今日用量是全部会话的合并口径，**不受开关影响**（决策见 `docs/adr/0020-provider-enablement.md`）。
 - 偏好面板的「CommandCode 本地代理」开关：在 `127.0.0.1:48620` 运行本地反向代理，为发往 CommandCode Provider API 的请求按对话补上 `CommandCode-Session-Id`（值取自请求体里的 `prompt_cache_key` / `metadata.user_id`；已有头保留，取不到则原样透传），并托管 `~/.kimi-code/config.toml` 的 `[providers.CommandCode].base_url` 指向本机。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`。配额抓取继续直连记录的代理上游（决策见 `docs/adr/0021-commandcode-local-proxy.md`）。
+- 偏好面板的「Web 工具本地代理」开关：在 `127.0.0.1:48621` 运行本地代理，把 kimi-code 的 `WebSearch` / `FetchURL` 请求翻译成 DeepSeek Search / Fetch API，并托管 `~/.kimi-code/config.toml` 的 `[services.moonshot_search]` / `[services.moonshot_fetch]` 的 `base_url` 指向本机；鉴权头原样透传（凭据取自这两个段的 `api_key`）。开启期间需保持 kimi-companion 运行；关闭会还原 `base_url`（决策见 `docs/adr/0023-web-tools-local-proxy.md`）。
 - 错误降级永不空白：`config.toml` 不可读 / 非法时菜单栏显示 `?kimi`；单个 Provider 缺配置、缺凭据或请求失败时显示 `⚠︎配置` / `⚠︎凭据`；「自动」解析不出 Provider 时显示 `⚠︎模型`，解析到已停用的 Provider 时显示 `⚠︎停用`。下拉菜单给出可照抄去改配置的中文说明。
 
 ## 清理 session 文件
@@ -72,7 +73,7 @@ Kimi Code 配套工具：macOS 菜单栏常驻 app（`LSUIElement`，无 Dock �
 
 ## 凭据
 
-凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；本 app 没有自己的凭据存储、不读 Keychain、不解析 `api_key_env`。对 `config.toml` 的写回仅限一个受控键：`[providers.CommandCode].base_url`（本地代理开关，ADR-0021）。凭据来源的例外是 `Kimi`（见下）。
+凭据**只读** kimi-code 自己的 `~/.kimi-code/config.toml`，取 `[providers.<段名>]` 段里的内联 `api_key`；本 app 没有自己的凭据存储、不读 Keychain、不解析 `api_key_env`。对 `config.toml` 的写回仅限两个本地代理开关对应的受控键：`[providers.CommandCode].base_url`（ADR-0021）与 `[services.moonshot_search].base_url` / `[services.moonshot_fetch].base_url`（ADR-0023）。凭据来源的例外是 `Kimi`（见下）。
 
 ```toml
 default_model = "OpenCode Go/deepseek-v4.1-flash"
@@ -100,7 +101,7 @@ base_url = "https://api.moonshot.cn/v1"
 api_key = "sk-..."
 ```
 
-- 本 app 对 `config.toml` 始终只读、不写回：新增 Kimi 支持不需要改任何配置。
+- 新增 Kimi 支持本身不需要改任何配置（`config.toml` 的受控写入仅限两个本地代理开关的键，见上）。
 - 这把 key 每次刷新（30 / 60 / 120s）随 `Authorization: Bearer` 发往 `https://api.moonshot.cn` 一次，仅此一个用途。
 - 代价是与内置搜索 / 抓取工具段耦合：改动或删除该 `api_key` 会让余额一并降级为 `⚠︎凭据`，菜单里给出具体原因（段不存在 / `api_key` 为空 / 只写了 `api_key_env`）。
 - 这一例外记录在 `docs/adr/0008-kimi-balance-scope-and-currency.md`。
@@ -200,3 +201,5 @@ swift run kimi-companion --self-check
 - `0019-command-code-alpha-quota.md` — CommandCode 三窗口配额的数据来源与三处刻意处理
 - `0020-provider-enablement.md` — 为什么偏好设置里要有 Provider 启用开关，以及停用 / 全停用 / 自动模式的边界
 - `0021-commandcode-local-proxy.md` — CommandCode 本地反向代理：补每对话 `CommandCode-Session-Id` 与托管 `base_url`
+- `0022-usage-heatmap-history-archive.md` — 用量热力图：历史每日用量与每日用量存档
+- `0023-web-tools-local-proxy.md` — Web 工具本地代理：把 `WebSearch` / `FetchURL` 翻译到 DeepSeek Search / Fetch API 并托管两个 service 的 `base_url`

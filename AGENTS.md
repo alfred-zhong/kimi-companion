@@ -4,13 +4,13 @@ macOS 13+ 菜单栏常驻 app：展示 kimi-code desktop 所用第三方 Provide
 
 ## 导览
 
-- `docs/adr/0001-0022-*.md`：每项功能的决策、约束与缘由，动手前按编号查对应 ADR；`CONTEXT.md` 产品背景，`GLOSSARY.md` 术语。
-- `Sources/kimi-companion/`：`Balance/`（Provider 抓取与凭据）、`Config/`（`config.toml` 读取与代理配置托管）、`Proxy/`（CommandCode 本机代理）、`Usage/`（日志读取、聚合、每日存档、热力图）、`Cleanup/`（清理扫描与执行）、`SleepGuard/`、`UI/`（菜单栏、偏好面板、热力图窗口）、`Refresh/`（抓取编排）、`Brand/`（logo）、`Model/`；`App.swift` 与 `RefreshController.swift` 是入口与 tick 主循环。
+- `docs/adr/0001-0023-*.md`：每项功能的决策、约束与缘由，动手前按编号查对应 ADR；`CONTEXT.md` 产品背景，`GLOSSARY.md` 术语。
+- `Sources/kimi-companion/`：`Balance/`（Provider 抓取与凭据）、`Config/`（`config.toml` 读取与代理配置托管）、`Proxy/`（CommandCode 本机代理、Web 工具本地代理）、`Usage/`（日志读取、聚合、每日存档、热力图）、`Cleanup/`（清理扫描与执行）、`SleepGuard/`、`UI/`（菜单栏、偏好面板、热力图窗口）、`Refresh/`（抓取编排）、`Brand/`（logo）、`Model/`；`App.swift` 与 `RefreshController.swift` 是入口与 tick 主循环。
 - `SelfCheck*.swift`：进程级断言测试；`Tools/` 是图标生成脚本；`Resources/` 是资源产物。
 
 ## 底线（细节见 ADR）
 
-- 凭据只读 `~/.kimi-code/config.toml` 内联 `api_key`；对该文件的唯一写入键是 `[providers.CommandCode].base_url`（ADR-0002 / 0008 / 0021）。
+- 凭据只读 `~/.kimi-code/config.toml` 内联 `api_key`；对该文件的写入键只有 `[providers.CommandCode].base_url` 与 `[services.moonshot_search].base_url` / `[services.moonshot_fetch].base_url`（ADR-0002 / 0008 / 0021 / 0023）。
 - 用量是一份合并口径，不按 provider / model 分组；无磁盘缓存，运行期持久化只在 UserDefaults（ADR-0004 / 0006 / 0014 / 0022）。
 - 删除与注销不可撤销，不留 `.bak` 备份；只有用户确认的清理才删文件 / 改 `projects.json` 等注册表（ADR-0007 / 0009 / 0015 / 0016 / 0017）。
 - 切换菜单栏展示的 Provider 只由用户触发；Provider 启用开关只影响余额侧，今日用量不受影响（ADR-0013 / 0020）。
