@@ -1,32 +1,20 @@
 import Foundation
 
-/// 触发键：八个单侧修饰键单选；默认右 Command（ADR-0024）。
+/// 触发键：右 ⌘ / 右 ⌥ 单选；默认右 ⌘（ADR-0024）。
 public enum VoiceTriggerKey: String, CaseIterable, Sendable, Equatable {
-    case leftCommand = "left-command"
     case rightCommand = "right-command"
-    case leftOption = "left-option"
     case rightOption = "right-option"
-    case leftControl = "left-control"
-    case rightControl = "right-control"
-    case leftShift = "left-shift"
-    case rightShift = "right-shift"
 
     public static let defaultKey: VoiceTriggerKey = .rightCommand
 
     public var displayName: String {
         switch self {
-        case .leftCommand: return "左 Command"
-        case .rightCommand: return "右 Command"
-        case .leftOption: return "左 Option"
-        case .rightOption: return "右 Option"
-        case .leftControl: return "左 Control"
-        case .rightControl: return "右 Control"
-        case .leftShift: return "左 Shift"
-        case .rightShift: return "右 Shift"
+        case .rightCommand: return "右 ⌘"
+        case .rightOption: return "右 ⌥"
         }
     }
 
-    /// 持久化 rawValue 的解析：缺失或非法值回退默认（右 Command）。
+    /// 持久化 rawValue 的解析：缺失、非法或已下线的键值回退默认（右 ⌘）。
     public static func resolved(_ raw: String?) -> VoiceTriggerKey {
         guard let raw, let key = VoiceTriggerKey(rawValue: raw) else { return .defaultKey }
         return key

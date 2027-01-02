@@ -10,7 +10,7 @@ Status: ready-for-agent
 
 ## Solution
 
-- 在 kimi-companion 里内置**语音输入**：按住**触发键**说话（默认右 Command，可在八个单侧修饰键中改选），松开后把这段录音交给 DeepSeek 语音识别接口**转写**成文字，写入当前聚焦应用的光标处。
+- 在 kimi-companion 里内置**语音输入**：按住**触发键**说话（默认右 ⌘，可改选右 ⌥），松开后把这段录音交给 DeepSeek 语音识别接口**转写**成文字，写入当前聚焦应用的光标处。
 - 屏幕底部居中显示**录音浮层**：录音中（带计时）→ 转写中 →（整理中）→ 已上屏或失败原因；不展示文字，结束或失败后约 1 秒自动消失。
 - 录音确认开始时与松开结束时各播放一个短提示音（闪电说同款音色）；误触取消、转写、整理、失败都静默。
 - 偏好设置新增「语音输入」section：启用开关、触发键选择、识别后「整理」开关（默认关闭）；常驻显示麦克风与辅助功能两项权限状态及「去开启」按钮；缺权限或 DeepSeek 凭据不可用时禁止启用并说明原因。
@@ -22,8 +22,8 @@ Status: ready-for-agent
 
 1. As a kimi-companion user, I want voice input built into kimi-companion, so that I can dictate text into any app without relying on 闪电说.
 2. As a privacy-conscious user, I want my recordings sent only to DeepSeek using my own `[providers.DeepSeek]` credential, so that no third-party app or server sees my voice.
-3. As a user, I want to hold down the right Command key to speak and release it to finish, so that I can dictate with one hand.
-4. As a user, I want to choose any of the eight single-side modifier keys (left/right Command, Option, Control, Shift) as the trigger key, so that I can avoid conflicts with my other apps.
+3. As a user, I want to hold down the right Command key (⌘) to speak and release it to finish, so that I can dictate with one hand.
+4. As a user, I want to choose between right Command (⌘) and right Option (⌥) as the trigger key, so that I can avoid conflicts with my other apps.
 5. As a user, I want right Command combined with another key (such as ⌘C) to keep working as a normal shortcut, so that enabling voice input doesn't break my existing shortcuts.
 6. As a user, I want a tap shorter than 200ms of the trigger key to be ignored as an accidental touch, so that I don't send snippets by mistake.
 7. As a user, I want recording to start buffering the moment I press the trigger key, so that my first words aren't lost.
@@ -99,7 +99,7 @@ Status: ready-for-agent
 
 ### 触发键
 
-- 默认右 Command；可改选八个单侧修饰键之一（左/右 Command、左/右 Option、左/右 Control、左/右 Shift），单选。
+- 默认右 ⌘；可改选右 ⌘ / 右 ⌥，单选；已下线的其他存量键值读取时回退默认并写回自愈。
 - 手势判定：按下触发键立刻开始缓冲录音；按住满 200ms 且期间未按其他键视为确认录音；期间按了其他键（成为组合键）或按住不足 200ms 松开，则取消并丢弃录音，按普通修饰键处理，全程静默、不发任何请求。
 - 确认录音时播放开始提示音；松开结束录音时播放结束提示音。
 - 触发监听与上屏模拟都需要辅助功能授权；录音需要麦克风授权。缺任一权限时无法开始录音（启用开关本身也被门禁挡住）。
@@ -161,7 +161,7 @@ Status: ready-for-agent
 ### 权限与偏好设置
 
 - 两项权限：麦克风（系统麦克风授权状态）与辅助功能（`AXIsProcessTrusted` 类查询）。
-- 偏好设置新增「语音输入」section：启用开关、触发键选择器（八个选项）、「识别后整理文本」开关；顶部常驻显示两项权限状态，缺失项旁有「去开启」按钮。
+- 偏好设置新增「语音输入」section：启用开关、触发键选择器（右 ⌘ / 右 ⌥ 两个选项）、「识别后整理文本」开关；顶部常驻显示两项权限状态，缺失项旁有「去开启」按钮。
 - 打开启用开关时：先触发麦克风系统请求；辅助功能则打开系统设置对应页面。缺任一权限时开关不能打开，并写明缺哪项。
 - DeepSeek 凭据不可用（段缺失 / `api_key` 为空或空白）时同样不能打开启用开关并写明原因；运行期凭据变得不可用时，触发录音会在浮层显示「凭据不可用」且不粘贴。
 - 偏好设置窗口需补 `NSMicrophoneUsageDescription` 文案（麦克风权限用途说明）。
@@ -172,7 +172,7 @@ Status: ready-for-agent
 - 真实系统边界（`AVAudioEngine`、全局修饰键监听、`CGEvent` 模拟 ⌘V、剪贴板读写、音频播放、`NSPanel` 展示、真实网络）只各有一层薄适配器；自检用替身覆盖其上层逻辑，不验证这些系统边界的真实行为。
 - Seams（按最高层优先，共三个）：
   1. **语音输入编排 seam**：以真实协调者为被测对象，注入替身触发事件源、录音器（返回 WAV 数据或失败）、转写端口、整理端口、上屏端口（记录粘贴文本与剪贴板恢复调用）、提示音端口、浮层观察者与可控时钟。
-     - 覆盖：误触（<200ms、期间按其他键）无提示音/无请求/无上屏；确认（≥200ms）播开始音并进入录音中；松开播结束音并进入转写中；转写成功后上屏；整理关闭时不出现整理中、粘贴原文；整理开启时出现整理中并粘贴整理文本；整理失败回退原文；最终文本去掉句末标点（含引号内末尾标点，仅标点视为空）；转写失败不粘贴不重试并显示原因；120 秒上限自动结束转写；录音中按 Esc 取消丢弃且静默；转写/整理中重入被忽略；已上屏/失败约 1 秒后回 idle；启用关闭时触发键无响应；不支持/无效触发键值回退右 Command；凭据不可用时触发显示原因且不粘贴；上屏后调用剪贴板恢复；全程不暴露文件依赖（不写盘）。
+     - 覆盖：误触（<200ms、期间按其他键）无提示音/无请求/无上屏；确认（≥200ms）播开始音并进入录音中；松开播结束音并进入转写中；转写成功后上屏；整理关闭时不出现整理中、粘贴原文；整理开启时出现整理中并粘贴整理文本；整理失败回退原文；最终文本去掉句末标点（含引号内末尾标点，仅标点视为空）；转写失败不粘贴不重试并显示原因；120 秒上限自动结束转写；录音中按 Esc 取消丢弃且静默；转写/整理中重入被忽略；已上屏/失败约 1 秒后回 idle；启用关闭时触发键无响应；不支持/无效/已下线触发键值回退右 ⌘；凭据不可用时触发显示原因且不粘贴；上屏后调用剪贴板恢复；全程不暴露文件依赖（不写盘）。
      - 先例：`RefreshController` 用 Fake 源驱动的 tick 状态机测试；CommandCode / Web 工具代理协调器用 Fake 上游与替身测试开关对账。
   2. **DeepSeek 边界 seam**：
      - WAV 编码纯函数：从 16 kHz 单声道 PCM 采样生成 16 位 PCM WAV，校验 RIFF/WAVE 头、声道、位深、采样率、数据长度与 120 秒/8 MiB 约束边界。
@@ -181,7 +181,7 @@ Status: ready-for-agent
      - 凭据读取：`[providers.DeepSeek]` 缺失 / `api_key` 空白时给出不可用原因；DeepSeek 在偏好中被停用时仍可读取凭据。
      - 先例：`SelfCheck+Proxy` / `SelfCheck+WebTools` 的 URLProtocol 替身验证真实 `URLSession` 客户端解码；`DeepSeekWebToolsTranslator` 的纯函数测试；`KimiConfigSource` 临时配置测试。
   3. **偏好与展示模型 seam**：
-     - `SettingsStore` 新键（启用、触发键、整理开关）经临时 UserDefaults suite 测试默认值（关 / 右 Command / 关）、往返读写、键不存在不凭空写盘、非法触发键值回退默认。
+     - `SettingsStore` 新键（启用、触发键、整理开关）经临时 UserDefaults suite 测试默认值（关 / 右 ⌘ / 关）、往返读写、键不存在不凭空写盘、非法或已下线触发键值回退默认。
      - 「语音输入」偏好 section 的状态模型：两项权限状态与缺失原因、DeepSeek 凭据不可用原因、能否打开启用开关的组合判断、"去开启" 动作的目标。
      - 录音浮层展示模型：阶段到文案、计时 `m:ss` 格式化（0:00、0:07、1:59、2:00 边界）、已上屏/失败文案的约 1 秒自动消失；菜单栏图标状态映射。
      - 先例：`StatusBarPresenter.renderMenu` 展示模型测试；清理偏好与 Web 工具设置使用临时 UserDefaults suite 的测试。
@@ -212,7 +212,7 @@ Status: ready-for-agent
   - 转写请求超时与整理请求超时采用短超时（不超过 60 秒），超时归入「超时」类原因。
   - 浮层计时格式 `m:ss`（如 `0:07`）；已上屏 / 失败原因停留约 1 秒。
   - 提示音为内嵌短音（闪电说同款音色），无单独静音开关。
-  - 偏好项键名：启用 / 触发键 / 整理开关三个 UserDefaults 键；键不存在时按默认值（关 / 右 Command / 关）读取且不写盘。
+  - 偏好项键名：启用 / 触发键 / 整理开关三个 UserDefaults 键；键不存在时按默认值（关 / 右 ⌘ / 关）读取且不写盘。
   - 录音中切换应用或焦点变化不影响本轮；上屏目标为松开后粘贴时刻的当前聚焦应用。
 - 文档：实现时写 `docs/adr/0024-voice-input.md`；按项目规范更新 `CHANGELOG.md`、`META` 与 `Resources/Info.plist` 版本；必要时更新 `AGENTS.md` 导览。`GLOSSARY.md` 已收录本功能五个术语。
 - 约束：SwiftUI 代码避免 `@State` / `@StateObject` 等宏展开 API（CLT-only 构建环境）；不新增 `DispatchQueue` / `actor`（除已有代理例外）；UI 文案为中文；不写日志文件；不 shell-out 外部进程。

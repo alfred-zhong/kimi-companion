@@ -727,11 +727,11 @@ extension SelfCheck {
                     && defaults.object(forKey: SettingsStore.voiceInputTriggerKeyName) == nil
                     && defaults.object(forKey: SettingsStore.voiceInputOrganizeEnabledKey) == nil)
             store.voiceInputEnabled = true
-            store.voiceInputTriggerKey = .leftOption
+            store.voiceInputTriggerKey = .rightOption
             store.voiceInputOrganizeEnabled = true
             let recreated = SettingsStore(defaults: defaults)
             check("Voice.Settings.roundTripEnabled", recreated.voiceInputEnabled)
-            check("Voice.Settings.roundTripTrigger", recreated.voiceInputTriggerKey == .leftOption)
+            check("Voice.Settings.roundTripTrigger", recreated.voiceInputTriggerKey == .rightOption)
             check("Voice.Settings.roundTripOrganize", recreated.voiceInputOrganizeEnabled)
         }
         do {
@@ -744,16 +744,27 @@ extension SelfCheck {
             check("Voice.Settings.invalidTriggerHealed",
                   defaults.string(forKey: SettingsStore.voiceInputTriggerKeyName) == "right-command")
         }
+        do {
+            let suite = "voice-settings-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set("left-option", forKey: SettingsStore.voiceInputTriggerKeyName)
+            let store = SettingsStore(defaults: defaults)
+            check("Voice.Settings.removedTriggerFallback", store.voiceInputTriggerKey == .rightCommand)
+            check("Voice.Settings.removedTriggerHealed",
+                  defaults.string(forKey: SettingsStore.voiceInputTriggerKeyName) == "right-command")
+        }
 
         // 触发键与失败文案。
         do {
-            check("Voice.Trigger.count", VoiceTriggerKey.allCases.count == 8)
+            check("Voice.Trigger.options", VoiceTriggerKey.allCases == [.rightCommand, .rightOption])
             check("Voice.Trigger.resolvedNil", VoiceTriggerKey.resolved(nil) == .rightCommand)
             check("Voice.Trigger.resolvedInvalid", VoiceTriggerKey.resolved("bogus") == .rightCommand)
-            check("Voice.Trigger.resolvedLeftShift", VoiceTriggerKey.resolved("left-shift") == .leftShift)
+            check("Voice.Trigger.resolvedRemoved", VoiceTriggerKey.resolved("left-shift") == .rightCommand)
+            check("Voice.Trigger.resolvedRightOption", VoiceTriggerKey.resolved("right-option") == .rightOption)
             check("Voice.Trigger.displayName",
-                  VoiceTriggerKey.rightCommand.displayName == "右 Command"
-                    && VoiceTriggerKey.allCases.allSatisfy { !$0.displayName.isEmpty })
+                  VoiceTriggerKey.rightCommand.displayName == "右 ⌘"
+                    && VoiceTriggerKey.rightOption.displayName == "右 ⌥")
             let failures: [(VoiceInputFailure, String)] = [
                 (.credentialUnavailable, "凭据不可用"),
                 (.network, "网络不可用"),

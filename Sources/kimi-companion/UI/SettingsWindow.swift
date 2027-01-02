@@ -112,7 +112,7 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(voiceInputEnabled, forKey: Self.voiceInputEnabledKey) }
     }
 
-    /// 按住说话用的触发键；默认右 Command，非法存量值回退默认。
+    /// 按住说话用的触发键；默认右 ⌘，非法或已下线的存量值回退默认。
     @Published public var voiceInputTriggerKey: VoiceTriggerKey {
         didSet { defaults.set(voiceInputTriggerKey.rawValue, forKey: Self.voiceInputTriggerKeyName) }
     }
@@ -190,7 +190,7 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         self.voiceInputOrganizeEnabled = defaults.bool(forKey: Self.voiceInputOrganizeEnabledKey)
         let storedTriggerRaw = defaults.string(forKey: Self.voiceInputTriggerKeyName)
         let trigger = VoiceTriggerKey.resolved(storedTriggerRaw)
-        // 非法存量值落回右 Command 并写回自愈；键不存在时不凭空创建。
+        // 非法或已下线的存量值落回右 ⌘ 并写回自愈；键不存在时不凭空创建。
         if let storedTriggerRaw, storedTriggerRaw != trigger.rawValue {
             defaults.set(trigger.rawValue, forKey: Self.voiceInputTriggerKeyName)
         }

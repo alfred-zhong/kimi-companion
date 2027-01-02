@@ -104,23 +104,15 @@ final class VoiceInputTriggerListener {
 
     static func keyCode(for key: VoiceTriggerKey) -> UInt16 {
         switch key {
-        case .leftCommand: return 55
         case .rightCommand: return 54
-        case .leftOption: return 58
         case .rightOption: return 61
-        case .leftControl: return 59
-        case .rightControl: return 62
-        case .leftShift: return 56
-        case .rightShift: return 60
         }
     }
 
     static func flag(for key: VoiceTriggerKey) -> NSEvent.ModifierFlags {
         switch key {
-        case .leftCommand, .rightCommand: return .command
-        case .leftOption, .rightOption: return .option
-        case .leftControl, .rightControl: return .control
-        case .leftShift, .rightShift: return .shift
+        case .rightCommand: return .command
+        case .rightOption: return .option
         }
     }
 }
