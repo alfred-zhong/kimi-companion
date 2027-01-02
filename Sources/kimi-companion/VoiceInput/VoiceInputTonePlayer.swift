@@ -1,6 +1,6 @@
 import AVFoundation
 
-/// 提示音播放：内嵌的开始 / 结束短音，走系统默认输出设备、音量跟随系统。
+/// 提示音播放：内嵌的开始 / 结束短音。每次播放都新建 `AVAudioPlayer`，跟随当时的系统默认输出设备，音量跟随系统。
 final class VoiceInputTonePlayer {
     private let startData = VoiceAudio.startToneWAV()
     private let endData = VoiceAudio.endToneWAV()
