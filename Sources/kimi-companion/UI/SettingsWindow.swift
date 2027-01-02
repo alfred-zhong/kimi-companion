@@ -17,6 +17,10 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// Web 工具本地代理开关与原服务地址记录（ADR-0023）。
     static let webToolsProxyEnabledKey = "webToolsProxyEnabled"
     static let webToolsProxyUpstreamsKey = "webToolsProxyUpstreams"
+    /// 语音输入偏好：启用开关、触发键、识别后整理开关（ADR-0024）。
+    static let voiceInputEnabledKey = "voiceInputEnabled"
+    static let voiceInputTriggerKeyKey = "voiceInputTriggerKey"
+    static let voiceInputOrganizeEnabledKey = "voiceInputOrganizeEnabled"
 
     /// 工作区保留数的默认值与合法范围；`0` 表示这个工作区不保留任何 session。
     public static let defaultCleanupKeepCount = 3
@@ -103,6 +107,26 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     /// 偏好面板里 Web 工具本地代理开关旁的运行状态 / 失败说明；不持久化。
     @Published public var webToolsProxyStatus: String?
 
+    /// 语音输入是否启用（ADR-0024）；默认关闭，键不存在时不写盘。
+    @Published public var voiceInputEnabled: Bool {
+        didSet { defaults.set(voiceInputEnabled, forKey: Self.voiceInputEnabledKey) }
+    }
+
+    /// 按住说话用的触发键；默认右 Command，非法存量值回退默认。
+    @Published public var voiceInputTriggerKey: VoiceTriggerKey {
+        didSet { defaults.set(voiceInputTriggerKey.rawValue, forKey: Self.voiceInputTriggerKeyKey) }
+    }
+
+    /// 识别后是否整理文本；默认关闭，键不存在时不写盘。
+    @Published public var voiceInputOrganizeEnabled: Bool {
+        didSet { defaults.set(voiceInputOrganizeEnabled, forKey: Self.voiceInputOrganizeEnabledKey) }
+    }
+
+    /// 「语音输入」section 的运行期状态（不持久化）：权限快照与不能启用的原因说明。
+    @Published public var voiceInputMicrophoneGranted: Bool = false
+    @Published public var voiceInputAccessibilityGranted: Bool = false
+    @Published public var voiceInputNotice: String?
+
     /// 开启代理时记录的原 search / fetch 服务地址（ADR-0023）。刻意不是 `@Published`。
     public var webToolsProxyUpstreams: WebToolsProxyConfigurator.Upstreams? {
         get {
@@ -162,6 +186,15 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         self.autoEnabled = defaults.bool(forKey: Self.autoKey)
         self.commandCodeProxyEnabled = defaults.bool(forKey: Self.commandCodeProxyEnabledKey)
         self.webToolsProxyEnabled = defaults.bool(forKey: Self.webToolsProxyEnabledKey)
+        self.voiceInputEnabled = defaults.bool(forKey: Self.voiceInputEnabledKey)
+        self.voiceInputOrganizeEnabled = defaults.bool(forKey: Self.voiceInputOrganizeEnabledKey)
+        let storedTriggerRaw = defaults.string(forKey: Self.voiceInputTriggerKeyKey)
+        let trigger = VoiceTriggerKey.resolved(storedTriggerRaw)
+        // 非法存量值落回右 Command 并写回自愈；键不存在时不凭空创建。
+        if let storedTriggerRaw, storedTriggerRaw != trigger.rawValue {
+            defaults.set(trigger.rawValue, forKey: Self.voiceInputTriggerKeyKey)
+        }
+        self.voiceInputTriggerKey = trigger
 
         // 停用集合：缺省为空 = 全启用；未知 rawValue / 已不在 supported 里的值读取时忽略，
         // 但初始化不写盘——沿用「键不存在时不自愈」的纪律，等用户动开关时再收敛。
@@ -209,18 +242,27 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let onProvidersChange: () -> Void
     private let onCommandCodeProxyToggle: (Bool) -> Void
     private let onWebToolsProxyToggle: (Bool) -> Void
+    private let onVoiceInputToggle: (Bool) -> Void
+    private let onVoiceInputPermissionAction: (VoicePermissionKind) -> Void
+    private let onVoiceInputRefresh: () -> Void
     private weak var statusBar: StatusBarController?
 
     public init(
         onIntervalChange: @escaping (RefreshInterval) -> Void,
         onProvidersChange: @escaping () -> Void = {},
         onCommandCodeProxyToggle: @escaping (Bool) -> Void = { _ in },
-        onWebToolsProxyToggle: @escaping (Bool) -> Void = { _ in }
+        onWebToolsProxyToggle: @escaping (Bool) -> Void = { _ in },
+        onVoiceInputToggle: @escaping (Bool) -> Void = { _ in },
+        onVoiceInputPermissionAction: @escaping (VoicePermissionKind) -> Void = { _ in },
+        onVoiceInputRefresh: @escaping () -> Void = {}
     ) {
         self.onIntervalChange = onIntervalChange
         self.onProvidersChange = onProvidersChange
         self.onCommandCodeProxyToggle = onCommandCodeProxyToggle
         self.onWebToolsProxyToggle = onWebToolsProxyToggle
+        self.onVoiceInputToggle = onVoiceInputToggle
+        self.onVoiceInputPermissionAction = onVoiceInputPermissionAction
+        self.onVoiceInputRefresh = onVoiceInputRefresh
     }
 
     public func attachStatusBar(_ bar: StatusBarController) {
@@ -247,6 +289,15 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             },
             onWebToolsProxyToggle: { [weak self] enabled in
                 self?.onWebToolsProxyToggle(enabled)
+            },
+            onVoiceInputToggle: { [weak self] enabled in
+                self?.onVoiceInputToggle(enabled)
+            },
+            onVoiceInputPermissionAction: { [weak self] kind in
+                self?.onVoiceInputPermissionAction(kind)
+            },
+            onVoiceInputRefresh: { [weak self] in
+                self?.onVoiceInputRefresh()
             }
         )
         let host = NSHostingController(rootView: view)
@@ -284,6 +335,42 @@ private struct SettingsView: View {
     let onProvidersChange: () -> Void
     let onCommandCodeProxyToggle: (Bool) -> Void
     let onWebToolsProxyToggle: (Bool) -> Void
+    let onVoiceInputToggle: (Bool) -> Void
+    let onVoiceInputPermissionAction: (VoicePermissionKind) -> Void
+    let onVoiceInputRefresh: () -> Void
+
+    private func voiceInputEnabledBinding() -> Binding<Bool> {
+        Binding(
+            get: { store.voiceInputEnabled },
+            set: { newValue in onVoiceInputToggle(newValue) }
+        )
+    }
+
+    private var voiceInputPermissionSnapshot: VoiceInputPermissionSnapshot {
+        VoiceInputPermissionSnapshot(
+            microphoneGranted: store.voiceInputMicrophoneGranted,
+            accessibilityGranted: store.voiceInputAccessibilityGranted
+        )
+    }
+
+    private var voiceInputPermissionItems: [VoicePermissionItem] {
+        VoiceInputPreferencesModel.permissionItems(voiceInputPermissionSnapshot)
+    }
+
+    private func permissionRow(_ item: VoicePermissionItem) -> some View {
+        HStack {
+            Text(item.title)
+            Spacer()
+            Text(item.granted ? "已授权" : "未授权")
+                .font(.callout)
+                .foregroundStyle(item.granted ? Color.secondary : Color.orange)
+            if let actionTitle = item.actionTitle, let action = item.action {
+                Button(actionTitle) {
+                    onVoiceInputPermissionAction(action)
+                }
+            }
+        }
+    }
 
     private func commandCodeProxyBinding() -> Binding<Bool> {
         Binding(
@@ -350,6 +437,42 @@ private struct SettingsView: View {
                 )
             }
             Section {
+                ForEach(voiceInputPermissionItems, id: \.kind) { item in
+                    permissionRow(item)
+                }
+                LabeledContent {
+                    Toggle("启用语音输入", isOn: voiceInputEnabledBinding())
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                } label: {
+                    Text("启用语音输入")
+                }
+                Picker("触发键", selection: $store.voiceInputTriggerKey) {
+                    ForEach(VoiceTriggerKey.allCases, id: \.self) { key in
+                        Text(key.displayName).tag(key)
+                    }
+                }
+                .pickerStyle(.menu)
+                LabeledContent {
+                    Toggle("识别后整理文本", isOn: $store.voiceInputOrganizeEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                } label: {
+                    Text("识别后整理文本")
+                }
+                if let notice = store.voiceInputNotice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: {
+                SettingsSectionHeader(
+                    title: "语音输入",
+                    description: "按住触发键说话，松开后用 DeepSeek 转写并写入当前输入框。需要麦克风与辅助功能权限；凭据取自 config.toml 的 [providers.DeepSeek]，与上方 DeepSeek 启用开关无关。开启「识别后整理文本」后会先经 deepseek-flash 去掉口语词、纠错与断句。录音与文本只在内存，不保存历史。"
+                )
+            }
+            Section {
                 LabeledContent {
                     Toggle("启用 CommandCode 本地代理", isOn: commandCodeProxyBinding())
                         .toggleStyle(.switch)
@@ -410,6 +533,9 @@ private struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            onVoiceInputRefresh()
+        }
         .frame(
             minWidth: SettingsWindowController.minimumSize.width,
             maxWidth: .infinity,

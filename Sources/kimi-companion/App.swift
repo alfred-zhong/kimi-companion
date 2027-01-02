@@ -25,6 +25,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsStore: SettingsStore?
     private var proxyCoordinator: CommandCodeProxyCoordinator?
     private var webToolsProxyCoordinator: WebToolsProxyCoordinator?
+    private var voiceInputRuntime: VoiceInputRuntime?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -108,6 +109,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let guard_ = SleepGuard(state: state)
         self.sleepGuard = guard_
 
+        // 语音输入：触发监听、录音器、上屏器、录音浮层与协调者；菜单栏图标状态稍后接入。
+        let voiceRuntime = VoiceInputRuntime(settings: settings, configSource: configSource)
+        self.voiceInputRuntime = voiceRuntime
+
         let settingsCtrl = SettingsWindowController(
             onIntervalChange: { [weak controller] newInterval in
                 controller?.intervalSeconds = newInterval.seconds
@@ -138,6 +143,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         CommandCodeProxyAlertPresenter.present(alert)
                     }
                 }
+            },
+            onVoiceInputToggle: { [weak voiceRuntime] enabled in
+                voiceRuntime?.handleEnableToggle(enabled)
+            },
+            onVoiceInputPermissionAction: { [weak voiceRuntime] kind in
+                voiceRuntime?.handlePermissionAction(kind)
+            },
+            onVoiceInputRefresh: { [weak voiceRuntime] in
+                voiceRuntime?.refreshState()
             }
         )
         self.settingsController = settingsCtrl
@@ -173,6 +187,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsCtrl.attachStatusBar(bar)
         self.statusBar = bar
+        voiceRuntime.attachStatusBar(bar)
+        voiceRuntime.start()
         if let startupProxyAlert {
             MainActor.assumeIsolated {
                 CommandCodeProxyAlertPresenter.present(startupProxyAlert)

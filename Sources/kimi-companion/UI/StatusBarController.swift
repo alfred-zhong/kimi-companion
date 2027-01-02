@@ -36,6 +36,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
     private var lastTitle: NSAttributedString?
     private var lastChrome: StatusBarPresenter.ChromeSpec?
     private var lastLogoKey: String?
+    /// 语音输入状态：录音中 / 处理中临时替换菜单栏图标，回到 idle 恢复常规图标。
+    private var voiceInputState: VoiceMenuBarState = .idle
     /// 扫描 / 弹窗 / 删除期间的 in-flight 标志：再点菜单项不产生第二个弹窗。
     private var cleanupInFlight = false
     private var caffeinateHeaderItem: NSMenuItem?
@@ -87,6 +89,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
 
     /// 偏好面板切换刷新档位后调用。
     public func restartTimer() { startTimer() }
+
+    /// 语音输入协调者驱动菜单栏图标状态（主线程调用）。
+    public func setVoiceInputState(_ state: VoiceMenuBarState) {
+        guard state != voiceInputState else { return }
+        voiceInputState = state
+        MainActor.assumeIsolated {
+            self.refreshLogo()
+        }
+    }
 
     // MARK: - Timer
 
@@ -224,11 +235,27 @@ public final class StatusBarController: NSObject, NSMenuDelegate, @unchecked Sen
         let visible = !state.configMissing
             && pid != .unknown
             && state.enabledProviders.contains(pid)
-        let cacheKey = visible ? "\(pid.rawValue)#\(active ? "active" : "idle")" : "none"
+        let voiceSymbol = VoiceMenuBarPresentation.symbolName(for: voiceInputState)
+        let cacheKey: String
+        if voiceSymbol != nil {
+            cacheKey = "voice#\(voiceInputState)"
+        } else {
+            cacheKey = visible ? "\(pid.rawValue)#\(active ? "active" : "idle")" : "none"
+        }
         // 同一 key 对应的 image 永远相同，重复赋值只会让 button 重新布局。
         guard lastLogoKey != cacheKey else { return }
         let image: NSImage?
-        if !visible {
+        if let voiceSymbol {
+            if let cached = logoCache[cacheKey] {
+                image = cached
+            } else if let symbol = NSImage(systemSymbolName: voiceSymbol, accessibilityDescription: "语音输入") {
+                symbol.isTemplate = true
+                logoCache[cacheKey] = symbol
+                image = symbol
+            } else {
+                image = nil
+            }
+        } else if !visible {
             image = nil
         } else if let cached = logoCache[cacheKey] {
             image = cached

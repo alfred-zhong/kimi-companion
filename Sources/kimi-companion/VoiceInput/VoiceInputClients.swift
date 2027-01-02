@@ -1,0 +1,204 @@
+import Foundation
+
+/// POST 能力的 HTTP 客户端端口：不把状态码收敛成错误，交由调用方按 DeepSeek 契约映射。
+public protocol VoiceHTTPClient: Sendable {
+    func send(_ request: URLRequest, timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse)
+}
+
+/// ephemeral `URLSession` 实现（无 URL 缓存 / cookie / 凭据存储，不落盘，符合 ADR-0004）。
+public struct VoiceURLSessionClient: VoiceHTTPClient {
+    private let session: URLSession
+
+    public init() {
+        self.init(configuration: URLSessionHTTPClient.ephemeralConfiguration())
+    }
+
+    init(configuration: URLSessionConfiguration) {
+        self.session = URLSession(configuration: configuration)
+    }
+
+    public func send(_ request: URLRequest, timeoutSeconds: Double) async throws -> (Data, HTTPURLResponse) {
+        var req = request
+        req.timeoutInterval = timeoutSeconds
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+}
+
+/// `multipart/form-data` 音频上传体。
+public enum VoiceMultipart {
+    public static func makeBoundary() -> String {
+        "kimi-companion-\(UUID().uuidString)"
+    }
+
+    public static func audioFileBody(
+        wav: Data,
+        boundary: String,
+        fieldName: String = "file",
+        filename: String = "audio.wav"
+    ) -> Data {
+        var data = Data(capacity: wav.count + 256)
+        func append(_ string: String) { data.append(contentsOf: string.utf8) }
+        append("--\(boundary)\r\n")
+        append("Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(filename)\"\r\n")
+        append("Content-Type: audio/wav\r\n")
+        append("\r\n")
+        data.append(wav)
+        append("\r\n--\(boundary)--\r\n")
+        return data
+    }
+}
+
+/// 共用的状态码 / 传输错误 → 失败原因映射。
+enum VoiceFailureMapping {
+    static func status(_ code: Int) -> VoiceInputFailure? {
+        switch code {
+        case 200..<300: return nil
+        case 400: return .invalidAudio
+        case 401, 403: return .unauthorized
+        case 408: return .uploadTimeout
+        case 413: return .audioTooLarge
+        case 429: return .rateLimited
+        case 503: return .serviceBusy
+        case 504: return .timeout
+        default: return .transcriptionFailed
+        }
+    }
+
+    static func transport(_ error: Error) -> VoiceInputFailure {
+        guard let urlError = error as? URLError else { return .transcriptionFailed }
+        switch urlError.code {
+        case .timedOut:
+            return .timeout
+        case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .networkConnectionLost, .internationalRoamingOff, .dataNotAllowed, .callIsActive,
+             .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+            return .network
+        default:
+            return .transcriptionFailed
+        }
+    }
+}
+
+/// DeepSeek 语音识别客户端：`POST <base_url>/v1/tools/asr`（ADR-0024）。
+public struct VoiceTranscriptionClient: Sendable {
+    public static let timeoutSeconds: Double = 60
+
+    private let http: VoiceHTTPClient
+
+    public init(http: VoiceHTTPClient = VoiceURLSessionClient()) {
+        self.http = http
+    }
+
+    public func transcribe(wav: Data, credential: VoiceDeepSeekCredential) async -> Result<String, VoiceInputFailure> {
+        let boundary = VoiceMultipart.makeBoundary()
+        var request = URLRequest(url: credential.asrURL)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(credential.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = VoiceMultipart.audioFileBody(wav: wav, boundary: boundary)
+
+        do {
+            let (data, response) = try await http.send(request, timeoutSeconds: Self.timeoutSeconds)
+            if let failure = VoiceFailureMapping.status(response.statusCode) {
+                return .failure(failure)
+            }
+            guard let decoded = try? JSONDecoder().decode(ASRResponse.self, from: data) else {
+                return .failure(.transcriptionFailed)
+            }
+            let text = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                return .failure(.emptyTranscription)
+            }
+            return .success(text)
+        } catch {
+            return .failure(VoiceFailureMapping.transport(error))
+        }
+    }
+
+    private struct ASRResponse: Decodable {
+        let text: String
+        /// 仅用于解码校验，不展示。
+        let durationMs: Int
+
+        enum CodingKeys: String, CodingKey {
+            case text
+            case durationMs = "duration_ms"
+        }
+    }
+}
+
+/// DeepSeek 整理客户端：`POST <base_url>/responses`，模型固定 `deepseek-flash`（ADR-0024）。
+public struct VoiceOrganizeClient: Sendable {
+    public static let model = "deepseek-flash"
+    public static let timeoutSeconds: Double = 60
+    public static let systemPrompt = "你是语音输入的整理助手：去掉口语赘词，纠正口误和错别字，合理断句并补全标点；保持原意，不扩写、不翻译、不解释。只输出整理后的文本，不要任何额外说明。"
+
+    private let http: VoiceHTTPClient
+
+    public init(http: VoiceHTTPClient = VoiceURLSessionClient()) {
+        self.http = http
+    }
+
+    public func organize(text: String, credential: VoiceDeepSeekCredential) async -> Result<String, VoiceInputFailure> {
+        let payload: [String: Any] = [
+            "model": Self.model,
+            "input": [
+                ["role": "system", "content": Self.systemPrompt],
+                ["role": "user", "content": text],
+            ],
+            "stream": false,
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return .failure(.transcriptionFailed)
+        }
+        var request = URLRequest(url: credential.responsesURL)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(credential.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+
+        do {
+            let (data, response) = try await http.send(request, timeoutSeconds: Self.timeoutSeconds)
+            if let failure = VoiceFailureMapping.status(response.statusCode) {
+                return .failure(failure)
+            }
+            guard let extracted = Self.extractText(from: data) else {
+                return .failure(.transcriptionFailed)
+            }
+            let cleaned = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                return .failure(.transcriptionFailed)
+            }
+            return .success(cleaned)
+        } catch {
+            return .failure(VoiceFailureMapping.transport(error))
+        }
+    }
+
+    /// 从 Responses 输出里提取 `output_text` 片段并拼接。
+    static func extractText(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        guard let output = root["output"] as? [[String: Any]] else { return nil }
+        var pieces: [String] = []
+        for item in output {
+            guard let content = item["content"] as? [[String: Any]] else { continue }
+            for part in content {
+                if let type = part["type"] as? String, type != "output_text" { continue }
+                if let text = part["text"] as? String {
+                    pieces.append(text)
+                }
+            }
+        }
+        guard !pieces.isEmpty else { return nil }
+        return pieces.joined()
+    }
+}
