@@ -69,12 +69,14 @@ final class VoiceInputRuntime {
     private let scheduler = VoiceTimerScheduler()
     private let overlay = VoiceInputOverlayPresenter()
     private let tonePlayer = VoiceInputTonePlayer()
+    private let outputMuter = VoiceOutputMuter()
     private let inserter = VoiceInputTextInserter()
     private let recorder = VoiceInputRecorder()
     private let transcriptionClient = VoiceTranscriptionClient()
     private let organizeClient = VoiceOrganizeClient()
     private var listener: VoiceInputTriggerListener?
     private var activationObserver: NSObjectProtocol?
+    private var terminationObserver: NSObjectProtocol?
     private(set) var coordinator: VoiceInputCoordinator!
 
     init(settings: SettingsStore) {
@@ -107,6 +109,15 @@ final class VoiceInputRuntime {
             },
             playEndTone: { [weak self] in
                 self?.tonePlayer.playEnd()
+            },
+            muteOutput: { [weak self] in
+                self?.outputMuter.beginMuting()
+            },
+            restoreOutput: { [weak self] in
+                self?.outputMuter.endMuting()
+            },
+            isMuteOutputEnabled: { [weak settings] in
+                settings?.voiceInputMuteOutputEnabled ?? true
             },
             overlay: { [weak self] state in
                 self?.overlay.show(state)
@@ -144,13 +155,18 @@ final class VoiceInputRuntime {
 
     deinit {
         listener?.stop()
+        outputMuter.endMuting()
         if let activationObserver {
             NotificationCenter.default.removeObserver(activationObserver)
+        }
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
         }
     }
 
     /// 启动语音输入运行时：持久化开关为启用才安装触发监听；否则只刷新权限状态。
     func start() {
+        outputMuter.recoverResidual()
         guard listener == nil else { return }
         let coordinator = self.coordinator!
         let triggerListener = VoiceInputTriggerListener(
@@ -176,6 +192,13 @@ final class VoiceInputRuntime {
             queue: .main
         ) { [weak self] _ in
             self?.refreshState()
+        }
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.outputMuter.endMuting()
         }
         refreshState()
     }

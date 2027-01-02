@@ -39,6 +39,9 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         public var restoreClipboard: () -> Void
         public var playStartTone: () -> Void
         public var playEndTone: () -> Void
+        public var muteOutput: () -> Void
+        public var restoreOutput: () -> Void
+        public var isMuteOutputEnabled: () -> Bool
         public var overlay: (VoiceOverlayState?) -> Void
         public var permissions: () -> VoiceInputPermissionSnapshot
         public var credentialAvailability: () -> VoiceCredentialAvailability
@@ -58,6 +61,7 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
 
     private var confirmTask: VoiceInputCancellable?
     private var maxDurationTask: VoiceInputCancellable?
+    private var muteTask: VoiceInputCancellable?
     private var restoreTask: VoiceInputCancellable?
     private var dismissTask: VoiceInputCancellable?
 
@@ -135,6 +139,9 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
             confirmTask = nil
             maxDurationTask?.cancel()
             maxDurationTask = nil
+            muteTask?.cancel()
+            muteTask = nil
+            ports.restoreOutput()
             ports.recorder.cancel()
             phase = .idle
             publish()
@@ -157,6 +164,13 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         confirmTask = nil
         phase = .recording(startedAt: startedAt)
         ports.playStartTone()
+        if ports.isMuteOutputEnabled() {
+            muteTask = ports.scheduler.after(VoiceAudio.startToneDuration) { [weak self] in
+                guard let self, case .recording = self.phase else { return }
+                self.muteTask = nil
+                self.ports.muteOutput()
+            }
+        }
         publish()
         maxDurationTask = ports.scheduler.after(Self.maxRecordingDuration) { [weak self] in
             self?.finishRecording()
@@ -167,6 +181,9 @@ public final class VoiceInputCoordinator: @unchecked Sendable {
         guard case .recording = phase else { return }
         maxDurationTask?.cancel()
         maxDurationTask = nil
+        muteTask?.cancel()
+        muteTask = nil
+        ports.restoreOutput()
         ports.playEndTone()
         guard let wav = ports.recorder.stop(), !wav.isEmpty else {
             beginFailure(.recordingFailed)

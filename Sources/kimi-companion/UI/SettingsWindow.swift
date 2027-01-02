@@ -19,6 +19,8 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
     static let voiceInputEnabledKey = "voiceInputEnabled"
     static let voiceInputTriggerKeyName = "voiceInputTriggerKey"
     static let voiceInputOrganizeEnabledKey = "voiceInputOrganizeEnabled"
+    /// 录音期间静音系统默认输出设备（ADR-0026）；默认开启，键不存在时不写盘。
+    static let voiceInputMuteOutputEnabledKey = "voiceInputMuteOutputEnabled"
     static let voiceInputAPIKeyName = "voiceInputAPIKey"
     static let voiceInputBaseURLName = "voiceInputBaseURL"
 
@@ -114,6 +116,11 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(voiceInputOrganizeEnabled, forKey: Self.voiceInputOrganizeEnabledKey) }
     }
 
+    /// 录音期间是否静音系统默认输出；默认开启，键不存在时不写盘。
+    @Published public var voiceInputMuteOutputEnabled: Bool {
+        didSet { defaults.set(voiceInputMuteOutputEnabled, forKey: Self.voiceInputMuteOutputEnabledKey) }
+    }
+
     /// 语音输入专用的 DeepSeek API Key（ADR-0025）。键不存在时为空字符串且不写盘；
     /// 提交空白即清除该项，下次读取回退为空 = 未配置。
     @Published public var voiceInputAPIKey: String {
@@ -188,6 +195,9 @@ public final class SettingsStore: ObservableObject, @unchecked Sendable {
         self.commandCodeProxyEnabled = defaults.bool(forKey: Self.commandCodeProxyEnabledKey)
         self.voiceInputEnabled = defaults.bool(forKey: Self.voiceInputEnabledKey)
         self.voiceInputOrganizeEnabled = defaults.bool(forKey: Self.voiceInputOrganizeEnabledKey)
+        self.voiceInputMuteOutputEnabled = defaults.object(forKey: Self.voiceInputMuteOutputEnabledKey) == nil
+            ? true
+            : defaults.bool(forKey: Self.voiceInputMuteOutputEnabledKey)
         let storedTriggerRaw = defaults.string(forKey: Self.voiceInputTriggerKeyName)
         let trigger = VoiceTriggerKey.resolved(storedTriggerRaw)
         // 非法或已下线的存量值落回右 ⌘ 并写回自愈；键不存在时不凭空创建。
@@ -483,6 +493,13 @@ private struct SettingsView: View {
                 } label: {
                     Text("识别后整理文本")
                 }
+                LabeledContent {
+                    Toggle("录音时静音扬声器", isOn: $store.voiceInputMuteOutputEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                } label: {
+                    Text("录音时静音扬声器")
+                }
                 if let notice = store.voiceInputNotice, !notice.isEmpty {
                     Text(notice)
                         .font(.callout)
@@ -492,7 +509,7 @@ private struct SettingsView: View {
             } header: {
                 SettingsSectionHeader(
                     title: "语音输入",
-                    description: "按住触发键说话，松开后用 DeepSeek 转写并写入当前输入框。需要麦克风与辅助功能权限；凭据为下方独立的 DeepSeek API Key 与接口地址。开启「识别后整理文本」后会先经 deepseek-flash 去掉口语词、纠错与断句。录音与文本只在内存，不保存历史。"
+                    description: "按住触发键说话，松开后用 DeepSeek 转写并写入当前输入框。需要麦克风与辅助功能权限；凭据为下方独立的 DeepSeek API Key 与接口地址。开启「识别后整理文本」后会先经 deepseek-flash 去掉口语词、纠错与断句。开启「录音时静音扬声器」后录音期间静音系统默认输出、结束立即恢复，不弹系统音量提示框。录音与文本只在内存，不保存历史。"
                 )
             }
             Section {

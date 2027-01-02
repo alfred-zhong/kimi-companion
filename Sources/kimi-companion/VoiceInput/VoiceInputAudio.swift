@@ -46,6 +46,25 @@ public enum VoiceAudio {
         VoiceTones.end()
     }
 
+    /// 开始提示音时长（秒）：确认录音时先外放开始音，播完再静音输出。
+    public static let startToneDuration: TimeInterval = wavDuration(startToneWAV())
+
+    /// 解析本 app 封装的 WAV（44 字节头）时长。
+    static func wavDuration(_ data: Data) -> TimeInterval {
+        guard data.count >= 44 else { return 0 }
+        func readUInt32(_ offset: Int) -> UInt32 {
+            let base = data.startIndex + offset
+            return UInt32(data[base])
+                | (UInt32(data[base + 1]) << 8)
+                | (UInt32(data[base + 2]) << 16)
+                | (UInt32(data[base + 3]) << 24)
+        }
+        let byteRate = readUInt32(28)
+        let dataSize = readUInt32(40)
+        guard byteRate > 0 else { return 0 }
+        return TimeInterval(dataSize) / TimeInterval(byteRate)
+    }
+
     private static func appendASCII(_ string: String, to data: inout Data) {
         data.append(contentsOf: string.utf8)
     }

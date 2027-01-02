@@ -45,7 +45,8 @@ extension SelfCheck {
             check("Voice.Coord.confirmStartTone", h.startTones == 1 && h.endTones == 0)
             check("Voice.Coord.confirmOverlay",
                   h.overlayLog.last! == VoiceOverlayState(stage: .recording, startedAt: start))
-            check("Voice.Coord.confirmMaxDuration", h.scheduler.pendingDelays == [120])
+            check("Voice.Coord.confirmMaxDuration",
+                  h.scheduler.pendingDelays == [VoiceAudio.startToneDuration, 120])
         }
 
         // 松开结束录音 → 响结束音 → 转写中 → 转写成功上屏一次 → 约 1 秒后回 idle。
@@ -1120,6 +1121,10 @@ final class VoiceHarness {
     var inserted: [String] = []
     var startTones = 0
     var endTones = 0
+    var muteCalls = 0
+    var restoreCalls = 0
+    var eventLog: [String] = []
+    var muteEnabled = true
     var transcribeCalls: [Data] = []
     var organizeCalls: [String] = []
     var enabled = true
@@ -1157,8 +1162,23 @@ final class VoiceHarness {
             },
             insertText: { [weak self] text in self?.inserted.append(text) },
             restoreClipboard: { [weak self] in self?.restoredClipboard += 1 },
-            playStartTone: { [weak self] in self?.startTones += 1 },
-            playEndTone: { [weak self] in self?.endTones += 1 },
+            playStartTone: { [weak self] in
+                self?.startTones += 1
+                self?.eventLog.append("startTone")
+            },
+            playEndTone: { [weak self] in
+                self?.endTones += 1
+                self?.eventLog.append("endTone")
+            },
+            muteOutput: { [weak self] in
+                self?.muteCalls += 1
+                self?.eventLog.append("mute")
+            },
+            restoreOutput: { [weak self] in
+                self?.restoreCalls += 1
+                self?.eventLog.append("restore")
+            },
+            isMuteOutputEnabled: { [weak self] in self?.muteEnabled ?? true },
             overlay: { [weak self] state in self?.overlayLog.append(state) },
             permissions: { [weak self] in
                 self?.permissions
@@ -1176,6 +1196,10 @@ final class VoiceHarness {
     func pressAndConfirm() {
         coordinator.triggerDown()
         scheduler.fireNextPending(matching: 0.2)
+    }
+
+    func fireMute() {
+        scheduler.fireNextPending(matching: VoiceAudio.startToneDuration)
     }
 
     func fireRestore() {
